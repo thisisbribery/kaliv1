@@ -52,6 +52,7 @@ struct Settings
     // added in phase 4 test3 (new settings go at the end, so older saves load with these at default)
     int hpfFm = 0, hpfFmSrc = ks::HPF_FM_SELF, hpfSpread = 0;
     int hpfSprFm = 0, hpfSprSrc = ks::HPF_SPR_MONO; // added in test4
+    int motCrush = 0;                               // added in test7 (MOTION HAVOC)
 };
 Settings S;
 
@@ -94,6 +95,15 @@ struct ParamDef
 
 static void FmtRate(char* s, int n, int v)
 {
+    int c = (int)lrintf(ks::MotionRateHz(v * 0.01f) * 100.f);
+    if(c < 1000)
+        snprintf(s, n, "%d.%02dHz", c / 100, c % 100);
+    else
+        snprintf(s, n, "%d.%dHz", c / 100, (c / 10) % 10);
+}
+// MOTION RATE (the CV OUTS LFO RATE uses plain FmtRate, so it doesn't turn into a glide time on SHIFT)
+static void FmtMotRate(char* s, int n, int v)
+{
     if(S.motType == ks::MOTION_SHIFT) // SHIFT: RATE is the glide time
     {
         int ms = (int)lrintf(ks::MotionGlideSec(v * 0.01f) * 1000.f);
@@ -103,11 +113,23 @@ static void FmtRate(char* s, int n, int v)
             snprintf(s, n, "%d.%02ds", ms / 1000, (ms / 10) % 100);
         return;
     }
-    int c = (int)lrintf(ks::MotionRateHz(v * 0.01f) * 100.f);
-    if(c < 1000)
-        snprintf(s, n, "%d.%02dHz", c / 100, c % 100);
+    FmtRate(s, n, v);
+}
+// MOTION CRUSH: HAVOC's engine clock
+static void FmtCrush(char* s, int n, int v)
+{
+    if(S.motType != ks::MOTION_HAVOC)
+        snprintf(s, n, "HAVOC ONLY");
+    else if(v == 0)
+        snprintf(s, n, "OFF 48k");
     else
-        snprintf(s, n, "%d.%dHz", c / 100, (c / 10) % 10);
+    {
+        int hz = (int)lrintf(ks::HavocClock(v * 0.01f) * 48000.f);
+        if(hz >= 10000)
+            snprintf(s, n, "%dk", (hz + 500) / 1000);
+        else
+            snprintf(s, n, "%d.%dk", hz / 1000, ((hz + 50) / 100) % 10);
+    }
 }
 static void FmtNote(char* s, int n, int v)
 {
@@ -172,9 +194,9 @@ ParamDef pPresets[] = {PF("SLOT", presetSlot, 0, 7, 0, FmtSlot), PA("LOAD", load
 ParamDef pSys[]  = {P("OVERSAMPLE", oversample, 0, 1, 1, kOsNames, ""), P("KNOB POP", knobPop, 0, 1, 1, kOnOff, ""),
                     PA("UPDATE", update), PA("INIT ALL", init)};
 ParamDef pMotion[] = {P("TYPE", motType, 0, ks::MOTION_NUM_TYPES - 1, ks::MOTION_FLANGER, ks::kMotionTypeNames, ""),
-                      PF("RATE", motRate, 0, 100, 30, FmtRate), P("FEEDBACK", motFb, -100, 100, 0, nullptr, ""),
+                      PF("RATE", motRate, 0, 100, 30, FmtMotRate), P("FEEDBACK", motFb, -100, 100, 0, nullptr, ""),
                       P("SPREAD", motSpread, 0, 180, 90, nullptr, "deg"), P("CHAOS", motChaos, 0, 100, 50, nullptr, "%"),
-                      P("POSITION", motPos, 0, 1, 0, kPosNames, ""), P("CV BASE", motBase, 0, 100, 0, nullptr, "%")};
+                      PF("CRUSH", motCrush, 0, 100, 0, FmtCrush), P("POSITION", motPos, 0, 1, 0, kPosNames, ""), P("CV BASE", motBase, 0, 100, 0, nullptr, "%")};
 ParamDef pReso[] = {P("TYPE", resType, 0, ks::RESO_NUM_TYPES - 1, ks::RESO_COMB, ks::kResoTypeNames, ""),
                     PF("PITCH", resNote, 16, 111, 48, FmtNote), PF("COLOR", resColor, 0, 100, 50, FmtColor),
                     P("DAMP", resDamp, 0, 100, 30, nullptr, "%"), P("DETUNE", resDetune, 0, 100, 10, nullptr, "%"),
@@ -224,7 +246,7 @@ const BlockDef kBlocks[B_COUNT] = {{"HOME", nullptr, 0},
                                    {"DRIVE A", pDrv[0], 8},
                                    {"DRIVE B", pDrv[1], 8},
                                    {"LPF", pLpf, 3},
-                                   {"MOTION", pMotion, 7},
+                                   {"MOTION", pMotion, 8},
                                    {"RESO", pReso, 7},
                                    {"MIX", pMix, 3},
                                    {"SQUASH", pSquash, 4},
@@ -350,6 +372,7 @@ static void AudioCallback(AudioHandle::InputBuffer in, AudioHandle::OutputBuffer
     p.motion.feedback  = S.motFb * 0.01f;
     p.motion.spread    = S.motSpread / 180.f;
     p.motion.chaos     = S.motChaos * 0.01f;
+    p.motion.crush     = S.motCrush * 0.01f;
     p.motionPre        = S.motPos == 1;
     p.reso.type        = S.resType;
     p.reso.amount      = miniL;
@@ -384,7 +407,8 @@ static void AudioCallback(AudioHandle::InputBuffer in, AudioHandle::OutputBuffer
             acts |= 1 << act[b];
     }
     activeActs = acts;
-    if(acts & (1 << ACT_SMASH)) // +18 dB into Drive A, Drive B and SQUASH to full
+    p.smash = acts & (1 << ACT_SMASH);
+    if(p.smash) // +18 dB into Drive A, Drive B and SQUASH to full
     {
         p.drive[0].boostDb = 18.f;
         p.drive[0].amount  = fmaxf(p.drive[0].amount, 0.35f);

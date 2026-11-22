@@ -94,6 +94,11 @@ class Squash
             float db = fastGainToDb(pk);
             float c  = db > envDb_ ? att_ : rel_;
             envDb_   = db + c * (envDb_ - db);
+            if(recover_ > 0)
+            {
+                recover_--;
+                envDb_ = fminf(envDb_, envPre_);
+            }
             // soft knee, 6 dB wide
             float over = envDb_ - thrDb_;
             float gr;
@@ -120,6 +125,20 @@ class Squash
     }
 
     float GainReductionDb() const { return grDb_; }
+
+    // SMASH edges (once per block). SMASH throws everything at the compressor, so when it lets go the detector
+    // is still up at the smashed level and would take a few hundred ms to release: a dip in level, transients
+    // dulled. Instead remember where the detector was when SMASH went on, and on release hold it no higher
+    // than that while the drives and gain glide back (~80 ms). The music under a SMASH is usually the same
+    // music, so that's where the detector belongs; if it has got louder since, the attack catches up.
+    void SetSmash(bool on)
+    {
+        if(on && !smash_)
+            envPre_ = envDb_;
+        if(!on && smash_)
+            recover_ = (int)(0.08f * kSampleRate);
+        smash_ = on;
+    }
 
   private:
 
@@ -153,6 +172,9 @@ class Squash
     float   ceil_ = 0.89f, invCeil_ = 1.f / 0.89f;
     float   makeup_ = 1.f, makeupTarget_ = 1.f, guardEnv_ = 0.f, guard_ = 0.f;
     float   thrDb_ = -10.f, slope_ = 0.f, att_ = 0.f, rel_ = 0.f, envDb_ = -120.f, grDb_ = 0.f;
+    float   envPre_ = -120.f;
+    int     recover_ = 0;
+    bool    smash_   = false;
     float   scA_ = onePoleCoef(80.f, kSampleRate);
     OnePole scL_, scR_;
 };

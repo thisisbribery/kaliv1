@@ -515,3 +515,27 @@ MOTION type 6, SHIFT: a three-band frequency shifter, after the Self-Care lever 
 ## Phase 4 test6 (2026-11-21)
 
 HPF click fix. With RES above 0, crossing the 1% "off" point at the bottom of the HPF knob snapped the resonance between 0 and full, which clicked (10-37 dB bursts above 4 kHz in the harness, worst on release with DRIVE). Now the resonance fades in over the bottom 3% of the knob, and Ms20Hpf glides R and the input drive per sample (~10 ms), which also smooths RES turns and the KILL LOWS jump. Harness test 10 steps the HPF on and off at several RES/DRIVE settings and compares the >4 kHz burst at each step with both settled states: within 0.3 dB now. Confirmed click-free on hardware.
+
+## Phase 4 test7 (2026-11-21)
+
+MOTION type 7, HAVOC: after the Havoc Chorus (effect 17) on Erica Synths' Black Hole DSP2, an FV-1 program with FEEDBACK / RATE / WIDTH. Its code isn't public, so this is rebuilt from how it behaves and from how an FV-1 chorus works (CHO RDA reads a delay line with a SIN LFO whose range can cover the whole 32K memory, coefficients reach ±2 so loop gain can pass 1, saturating arithmetic, and the DSP2's CRUSH lowers the chip clock).
+
+- Motion::kLen goes 4096 -> 32768 per side (680 ms; SDRAM 352 KB used). The other types only read the last 85 ms, so they're unchanged.
+- Knob = WIDTH: wet in over 1-10%, width 10 * (maxW/10)^knob samples (0.2 ms .. 680 ms), read delay = 0.5 ms + width * (0.5 + 0.5 sin), Hermite read. Width glides with the shared ~10 ms smoother.
+- FEEDBACK: page value * 1.15, so above ±0.87 it self-oscillates. Loop: DC blocker (~20 Hz), one-pole damping at 0.35 of the engine clock, fastTanh, into the write. The knob doesn't push feedback. Swept copy scaled by 1 / (1 + 1.5 * max(0, |fb| - 0.6)) (about -5 dB at the top) so a ringing loop render sits about 5 dB over the input instead of 9.
+- CRUSH (new MOTION row, motCrush appended to Settings, so saves and presets migrate): engine clock 48 kHz * 2^(-5.585 c), 48k .. 1k. The LFO, the delay line and the loop all run per tick; the input and the held output go through two one-poles at 0.4 of the tick rate. Wet, width and feedback still glide in real time. The dry path is never crushed. Other types show HAVOC ONLY.
+- CHAOS: random walk on the sweep (0.6 * chaos^2, L and R opposite), and above 60% LFO phase jumps at up to ~2 per cycle (at least 2/s).
+- Output: x + wet * (0.7 * (x + swept) - x).
+- Fix in passing: the CV OUTS LFO RATE used the MOTION RATE formatter, so on SHIFT it showed a glide time. MOTION RATE now has its own (FmtMotRate).
+- Harness test 11: FEEDBACK ±100 keeps ringing 3.5 s after a noise burst (-12 dB), +50 dies away, CRUSH 60% drops the swept copy's 8 kHz band 29 dB, a width x feedback x rate x chaos x crush sweep stays finite. Mac CPU: HAVOC 67 ms per 48 s, between FLANGER and SHIFT, under CHAOS.
+
+## Phase 4 test8 (2026-11-22)
+
+Two fixes from Mitch's playing (test7's HAVOC is in the same build; test7 was never flashed).
+
+- SHIFT stuck / stereo image. Three causes, all fixed in dsp/motion.h:
+  - When the knob hit the bottom, MOTION stopped processing but kept its glide position, oscillator phases, feedback and delay line. Turning it back up resumed from the old (often full) shift and gliding down from there, plus a burst of old audio from the feedback. Now MOTION resets its state the moment it goes off and clears the delay line 2048 samples per block (all types).
+  - SPREAD turned the R oscillators by a fixed angle, so a band that wasn't shifting (low knob, or a band CHAOS parked near 0 Hz) still came out with L and R up to 180° apart. That's a static twist of the stereo image. Now each band's SPREAD, and a pull of its oscillator back to 0°, fade in below 3 Hz of offset; at 0 Hz the band is the plain signal on both sides.
+  - The knob's bottom 3% is a dead zone for SHIFT, so a knob that reads slightly above zero fully CCW still turns it off.
+- SMASH release dip. SMASH pushes SQUASH to full, so on release the compressor's detector sat at the smashed level and released from there (150 ms GLUE / 60 ms SLAM): up to -10 dB for ~250 ms with transients dulled. Now Squash::SetSmash remembers the detector level when SMASH goes on and holds the detector no higher than that for 80 ms after release. ChainParams.smash carries the flag; the firmware sets it.
+- Harness test 12: SHIFT full then down to 2%, and full/off/30% vs straight to 30%, null to -200 dB (old code: -27 dB and +3 dB); a mono 80 Hz sine with the low band at 0 Hz keeps L = R at 80 Hz (-72 dB side vs 0 dB before). Test 13: after a 1 s SMASH, no 50 ms window dips (was -3 to -10 dB); worst is a +1.1 dB SMASH tail in the 50-100 ms window on SLAM.

@@ -4,7 +4,7 @@
 //   render make-loop out.wav         writes a synthetic stereo drum/bass/pad loop (8 s, 48 kHz)
 //   render in.wav out.wav key=value  renders a file through the chain
 //
-// Keys: mo mo.type mo.rate mo.fb mo.spread mo.chaos mo.pre re re.type re.note re.color re.damp re.detune
+// Keys: mo mo.type mo.rate mo.fb mo.spread mo.chaos mo.crush mo.pre re re.type re.note re.color re.damp re.detune
 //       re.freeze re.pre hpf res hdrv hfm hfm.src hspread hsfm hsfm.src hpf24 lpf lres lpf24 all(0/1) os(0/1) mix eqpow trim
 //       a.type a.amt a.shape a.tone a.bias a.stereo a.mix a.trim  (same for b.)
 //       sq sq.comp sq.clip sq.ceil sq.out
@@ -216,6 +216,7 @@ static void SetParam(ChainParams& p, const char* kv)
     else if(k == "mo.fb") p.motion.feedback = f;
     else if(k == "mo.spread") p.motion.spread = f;
     else if(k == "mo.chaos") p.motion.chaos = f;
+    else if(k == "mo.crush") p.motion.crush = f;
     else if(k == "mo.pre") p.motionPre = f > 0;
     else if(k == "re") p.reso.amount = f;
     else if(k == "re.type") p.reso.type = Lookup(v, kResoTypeNames, RESO_NUM_TYPES);
@@ -831,6 +832,260 @@ static int Test()
                            res * 100.f, drv * 100.f, d, ok ? "ok" : "FAIL");
                     fails += !ok;
                 }
+    }
+
+    // 11. MOTION HAVOC: FEEDBACK past unity keeps ringing after the input stops (and stays bounded), lower
+    //     feedback dies away, CRUSH darkens the swept copy, and a sweep of every extreme stays finite.
+    printf("\nMOTION HAVOC\n");
+    {
+        auto havoc = [](float amt, float fb, float rate, float chaos, float crush) {
+            ChainParams p;
+            p.motion.type      = MOTION_HAVOC;
+            p.motion.amount    = amt;
+            p.motion.feedback  = fb;
+            p.motion.rate      = rate;
+            p.motion.chaos     = chaos;
+            p.motion.crush     = crush;
+            p.squash.ceilingDb = 0.f;
+            p.squash.clip      = CLIP_HARD;
+            p.squash.outDb     = -24.f;
+            return p;
+        };
+        auto check = [](const std::vector<float>& a, const std::vector<float>& b, float& peak) {
+            peak = 0.f;
+            for(size_t i = 0; i < a.size(); i++)
+            {
+                if(!std::isfinite(a[i]) || !std::isfinite(b[i]))
+                    return false;
+                if(i >= 4800) // after OUT has glided down to -24 dB
+                    peak = fmaxf(peak, fmaxf(fabsf(a[i]), fabsf(b[i])) * 15.85f);
+            }
+            return true;
+        };
+        // a noise burst, then silence
+        const int          N = 4 * 48000;
+        std::vector<float> bl(N, 0.f), br(N, 0.f);
+        uint32_t           seed = 99;
+        for(int i = 0; i < 24000; i++)
+        {
+            seed = seed * 1664525u + 1013904223u;
+            bl[i] = br[i] = 0.3f * ((int32_t)seed * (1.f / 2147483648.f));
+        }
+        for(float fb : {1.f, -1.f, 0.5f})
+            for(float crush : {0.f, 0.7f})
+            {
+                ChainParams p = havoc(0.4f, fb, 0.3f, 0.f, crush);
+                Run(p, bl, br, ol, orr);
+                float pk;
+                bool  fin  = check(ol, orr, pk);
+                float tail = gainToDb(Rms(ol, N - 48000) * 15.85f);
+                bool  ok   = fin && pk < 4.f && (fabsf(fb) > 0.9f ? tail > -30.f : tail < -60.f);
+                printf("FEEDBACK %+4.0f%% CRUSH %2.0f%%: last second %6.1f dB (%s), peak %4.2f %s\n", fb * 100.f,
+                       crush * 100.f, tail, fabsf(fb) > 0.9f ? "rings on" : "dies away", pk, ok ? "ok" : "FAIL");
+                fails += !ok;
+            }
+        // CRUSH: the swept copy loses its top end (its 8 kHz band, vs CRUSH off). Fully wet the output is
+        // 0.7 x (dry + swept), so the swept copy is the output less 0.7 x dry.
+        {
+            float eff[2];
+            for(int k = 0; k < 2; k++)
+            {
+                ChainParams q = havoc(0.f, 0.f, 0.3f, 0.f, 0.f), p = havoc(0.35f, 0.f, 0.3f, 0.f, k ? 0.6f : 0.f);
+                std::vector<float> rl, rr;
+                Run(q, l, r, rl, rr);
+                Run(p, l, r, ol, orr);
+                for(size_t i = 0; i < ol.size(); i++)
+                    ol[i] -= 0.7f * rl[i];
+                eff[k] = BandDb(ol, 8000.f);
+            }
+            bool ok = eff[0] - eff[1] > 15.f;
+            printf("CRUSH 60%% (%.1f kHz clock): 8 kHz band of the swept copy %+.1f dB vs off %s\n",
+                   HavocClock(0.6f) * 48.f, eff[1] - eff[0], ok ? "ok" : "FAIL");
+            fails += !ok;
+        }
+        // every extreme together
+        {
+            bool  bad = false;
+            float pk  = 0.f;
+            for(float amt : {0.2f, 0.6f, 1.f})
+                for(float fb : {-1.f, 1.f})
+                    for(float rate : {0.f, 1.f})
+                        for(float chaos : {0.f, 1.f})
+                            for(float crush : {0.f, 1.f})
+                            {
+                                Run(havoc(amt, fb, rate, chaos, crush), l, r, ol, orr);
+                                float p1;
+                                bad |= !check(ol, orr, p1);
+                                pk = fmaxf(pk, p1);
+                            }
+            bool ok = !bad && pk < 4.f;
+            printf("sweep width x feedback x rate x chaos x crush: %s, peak %.2f %s\n", bad ? "NaN" : "finite", pk,
+                   ok ? "ok" : "FAIL");
+            fails += !ok;
+        }
+    }
+
+    // 12. MOTION SHIFT never sticks: turned back down it leaves nothing behind, and a band that isn't shifting
+    //     isn't phase-turned (no static L/R twist from SPREAD). (a) Up to full with slow glide and feedback,
+    //     back to 2% (inside the dead zone): must null against SHIFT never touched. (b) Up, down to 0, up to
+    //     30%: must null against going straight to 30% at the same moment (no stale glide or oscillator
+    //     phase). (c) A mono sine in the low band with CHAOS where that band's offset is 0 Hz: L and R stay
+    //     the same signal (side well below mid).
+    {
+        printf("\nMOTION SHIFT state:\n");
+        static Chain       A, B;
+        std::vector<float> sl, sr;
+        MakeLoop(sl, sr, 8.f);
+        auto shift = [](float fb) {
+            ChainParams p;
+            p.motion.type     = MOTION_SHIFT;
+            p.motion.feedback = fb;
+            p.motion.rate     = 1.f; // 2.4 s glide
+            p.motion.spread   = 0.5f;
+            p.motion.chaos    = 0.5f;
+            return p;
+        };
+        // knob curves: t in seconds -> knob for A and for B
+        auto nullDb = [&](float fb, float (*ka)(float), float (*kb)(float), float from) {
+            A = Chain();
+            A.Init();
+            B = Chain();
+            B.Init();
+            ChainParams pa = shift(fb), pb = shift(fb);
+            ChainMeters m;
+            float       al[48], ar[48], bl[48], br[48];
+            double      e = 0, s = 0;
+            for(size_t i = 0; i + 48 <= sl.size(); i += 48)
+            {
+                float t           = i / 48000.f;
+                pa.motion.amount  = ka(t);
+                pb.motion.amount  = kb(t);
+                A.Process(pa, &sl[i], &sr[i], al, ar, 48, m);
+                B.Process(pb, &sl[i], &sr[i], bl, br, 48, m);
+                if(t >= from)
+                    for(int k = 0; k < 48; k++)
+                    {
+                        e += (al[k] - bl[k]) * (al[k] - bl[k]) + (ar[k] - br[k]) * (ar[k] - br[k]);
+                        s += bl[k] * bl[k] + br[k] * br[k];
+                    }
+            }
+            return 10.f * log10f((float)(e / s) + 1e-20f);
+        };
+        for(float fb : {0.f, 0.7f, -0.7f})
+        {
+            float db = nullDb(fb, [](float t) { return t < 1.f ? 0.f : t < 3.f ? 1.f : 0.02f; },
+                              [](float) { return 0.f; }, 4.f);
+            bool ok = db < -90.f;
+            printf("FEEDBACK %+3.0f%%: full then down to 2%%, vs never touched %7.1f dB %s\n", fb * 100.f, db,
+                   ok ? "ok" : "FAIL");
+            fails += !ok;
+            db = nullDb(fb, [](float t) { return t < 1.f ? 0.f : t < 3.f ? 1.f : t < 3.5f ? 0.f : 0.3f; },
+                        [](float t) { return t < 3.5f ? 0.f : 0.3f; }, 3.5f);
+            ok = db < -90.f;
+            printf("FEEDBACK %+3.0f%%: full, off, then 30%%, vs straight to 30%% %7.1f dB %s\n", fb * 100.f, db,
+                   ok ? "ok" : "FAIL");
+            fails += !ok;
+        }
+        {
+            std::vector<float> ml(4 * 48000), mr;
+            for(size_t i = 0; i < ml.size(); i++)
+                ml[i] = 0.3f * sinf(2.f * kPi * 80.f * i / 48000.f);
+            mr = ml;
+            ChainParams p   = shift(0.f);
+            p.motion.rate   = 0.f;
+            p.motion.chaos  = 90.f / 280.f; // low band offset 0 Hz
+            p.motion.amount = 0.6f;
+            Run(p, ml, mr, ol, orr);
+            // at 80 Hz only (one DFT bin over 3 s): the mid band also catches some of the sine, but it is
+            // shifting (to 130 Hz here), so SPREAD is meant to widen that part
+            double mc = 0, ms = 0, sc = 0, ss = 0;
+            for(size_t i = 48000; i < ol.size(); i++)
+            {
+                float w = 2.f * kPi * 80.f * i / 48000.f, m = 0.5f * (ol[i] + orr[i]), d = 0.5f * (ol[i] - orr[i]);
+                mc += m * cosf(w);
+                ms += m * sinf(w);
+                sc += d * cosf(w);
+                ss += d * sinf(w);
+            }
+            float db = 10.f * log10f((float)((sc * sc + ss * ss) / (mc * mc + ms * ms)) + 1e-20f);
+            bool  ok = db < -40.f;
+            printf("mono 80 Hz, low band at 0 Hz, SPREAD 90: side vs mid at 80 Hz %6.1f dB %s\n", db, ok ? "ok" : "FAIL");
+            fails += !ok;
+        }
+    }
+
+    // 13. SMASH release: no dip afterwards. SMASH drives SQUASH's compressor to full, so its detector sits far
+    //     above the normal level when the button lets go; it used to release from there (up to -10 dB for a
+    //     quarter second). After the first 50 ms (the gain glides back) no 50 ms window may dip more than 1 dB
+    //     below a chain that never smashed (the next one can still carry a little of the SMASH tail: < +1.5).
+    {
+        printf("\nSMASH release:\n");
+        static Chain       A, B;
+        std::vector<float> sl, sr;
+        MakeLoop(sl, sr, 6.f);
+        struct Cfg
+        {
+            float a, b, sq;
+            int   comp;
+        } cfgs[] = {{0.2f, 0.f, 0.3f, COMP_GLUE}, {0.3f, 0.2f, 0.5f, COMP_GLUE}, {0.2f, 0.f, 0.3f, COMP_SLAM},
+                    {0.f, 0.f, 0.1f, COMP_GLUE}};
+        for(auto& c : cfgs)
+        {
+            A = Chain();
+            A.Init();
+            B = Chain();
+            B.Init();
+            ChainParams p;
+            p.drive[0].type   = DRIVE_TANH;
+            p.drive[1].type   = DRIVE_FOLD;
+            p.drive[0].amount = c.a;
+            p.drive[1].amount = c.b;
+            p.squash.amount   = c.sq;
+            p.squash.comp     = c.comp;
+            ChainMeters m;
+            float       al[48], ar[48], bl[48], br[48];
+            double      e = 0, s = 0;
+            int         w = 0, win = 0;
+            float       lo = 0.f, hi = 0.f;
+            for(size_t i = 0; i + 48 <= sl.size(); i += 48)
+            {
+                float       t = i / 48000.f;
+                ChainParams q = p;
+                if(t >= 2.f && t < 3.f) // what the firmware does while SMASH is held
+                {
+                    q.smash              = true;
+                    q.drive[0].boostDb   = 18.f;
+                    q.drive[0].amount    = fmaxf(q.drive[0].amount, 0.35f);
+                    q.drive[1].amount    = 1.f;
+                    q.squash.amount      = 1.f;
+                }
+                A.Process(q, &sl[i], &sr[i], al, ar, 48, m);
+                B.Process(p, &sl[i], &sr[i], bl, br, 48, m);
+                if(t >= 3.f && t < 4.f)
+                {
+                    for(int k = 0; k < 48; k++)
+                    {
+                        e += al[k] * al[k] + ar[k] * ar[k];
+                        s += bl[k] * bl[k] + br[k] * br[k];
+                    }
+                    if(++w == 50)
+                    {
+                        float db = 10.f * log10f((float)(e / s));
+                        if(win++ > 0)
+                        {
+                            lo = fminf(lo, db);
+                            hi = fmaxf(hi, db);
+                        }
+                        e = s = 0;
+                        w     = 0;
+                    }
+                }
+            }
+            bool ok = lo > -1.f && hi < 1.5f;
+            printf("DRV A %2.0f B %2.0f SQ %2.0f %s: 50 ms windows after release %+5.1f .. %+4.1f dB %s\n", c.a * 100.f,
+                   c.b * 100.f, c.sq * 100.f, kCompTypeNames[c.comp], lo, hi, ok ? "ok" : "FAIL");
+            fails += !ok;
+        }
     }
 
     printf("\n%s (%d failures)\n", fails ? "FAILED" : "all tests pass", fails);

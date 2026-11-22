@@ -21,7 +21,7 @@ Plus: six CV outs that follow the music (envelopes, transients, LFOs, chaos), tw
 
 **Support:** find it useful? [Buy me a coffee on Ko-fi](https://ko-fi.com/thisisbribery).
 
-**Status:** phase 4 test6 (MOTION SHIFT, the three-band frequency shifter, and a click-free HPF). Every block is in and has been played on hardware. Phase 5 (KNOB MAP, polish) is next.
+**Status:** phase 4 test8 (MOTION HAVOC, SHIFT that never sticks, no level dip after SMASH). Every block is in and has been played on hardware. Phase 5 (KNOB MAP, polish) is next.
 
 ## Contents
 
@@ -187,11 +187,12 @@ Cutoff runs 20 Hz to 20 kHz; fully CW is off, and the last 3% at the bottom clos
 
 | Setting | Range | What it does |
 |---|---|---|
-| TYPE | FLANGER, CHAOS, ENSEMBLE, PHASER, WARP, SHIFT | |
+| TYPE | FLANGER, CHAOS, ENSEMBLE, PHASER, WARP, SHIFT, HAVOC | |
 | RATE | 0.02-20 Hz | LFO speed (SHIFT: glide time, 30 ms-2.4 s) |
-| FEEDBACK | -100..+100 | base feedback; the knob's second half pushes it to ±0.97 (not on SHIFT) |
+| FEEDBACK | -100..+100 | base feedback; the knob's second half pushes it to ±0.97 (not on SHIFT or HAVOC) |
 | SPREAD | 0-180° | L/R phase offset |
 | CHAOS | 0-100% | randomness (meaning per type, below) |
+| CRUSH | OFF, 48k-1.0k | HAVOC only: the engine's clock (shows HAVOC ONLY on the other types) |
 | POSITION | POST / PRE | after the LPF, or before Drive A (so the drives distort it) |
 | CV BASE | 0-100% | |
 
@@ -203,13 +204,23 @@ Cutoff runs 20 Hz to 20 kHz; fully CW is off, and the last 3% at the bottom clos
 | PHASER | 6-stage stereo phaser, 150 Hz-3.4 kHz | |
 | WARP | worn tape: wow, flutter, drift; fully wet it's the warped signal alone | how often it drops out and dulls |
 | SHIFT | three-band frequency shifter (below) | morphs the offsets from set A to set B |
+| HAVOC | a chorus with the limits off: huge sweeps, feedback that rings on its own, its own CRUSH clock (below) | drift on the sweep; above 60% random jumps |
 
 **SHIFT** splits the signal at 250 Hz and 2.5 kHz and moves every frequency in each band up or down by a fixed number of Hz. Unlike pitch shifting, the harmonics stop lining up, so it goes metallic, clangy and inside-out; bands moving in opposite directions tear the spectrum apart, and anything pushed below 0 Hz folds back up. It's after the Self-Care lever in Freakshow MISHBY.
 
-- The knob is the lever: 0 to the full offsets over the whole travel, gliding at the RATE time. The first quarter also blends the dry signal in, so small amounts swirl and beat against the dry sound; past a quarter it's the shifted signal alone.
+- The knob is the lever: 0 to the full offsets over the travel, gliding at the RATE time. The bottom 3% is off, and turned off SHIFT forgets everything, so it always comes back in clean. The first quarter also blends the dry signal in, so small amounts swirl and beat against the dry sound; past a quarter it's the shifted signal alone.
 - CHAOS 0% is set A (low +90, mid -300, high -1500 Hz), 100% is set B (low -190, mid +900, high +2500 Hz), in between morphs. 50% gives low -50, mid +300, high +500.
-- SPREAD turns the right side's shifter oscillators by 0-180°, for width without changing the pitches.
+- SPREAD turns the right side's shifter oscillators by 0-180°, for width without changing the pitches. A band that's barely moving (under 3 Hz) is left as it is on both sides, so the stereo image never sits twisted.
 - FEEDBACK runs the output back in through 30 ms, so every pass shifts again: a rising or falling spiral. It comes in with the knob and isn't pushed to maximum by the knob's second half, unlike the other types. The level is compensated so high feedback doesn't jump in volume.
+
+**HAVOC** is an FV-1 style chorus (one delay line per side, read by a sine LFO) with every limit a normal chorus keeps taken off. It's after the Havoc Chorus on Erica Synths' Black Hole DSP2, rebuilt from how that one behaves; no code from it.
+
+- The knob is WIDTH. The first 10% fades the effect in, then the sweep widens from 0.2 ms to 680 ms (exponential, so the chorus range is in the lower third). Small widths are a chorus; up the knob it turns into tape-warp swoops, and with RATE up too the read point outruns the audio and runs backwards. CV on the knob is the move: the sweep jumps with it.
+- FEEDBACK goes past unity: the top 13% of the setting (above about ±87) rings on its own, and the sweep bends the ring, which is where the metallic sounds come from. Negative feedback rings hollow, an octave down. A soft clip in the loop holds the ring, and the swept copy is turned down about 5 dB at the top so it doesn't jump in level. Unlike the other types the knob doesn't push the feedback.
+- CRUSH slows the whole engine's clock from 48 kHz down to 1 kHz, like lowering the DSP2's DSP clock: the delays stretch, the LFO slows, the ring drops in pitch, and it goes dark and grainy. The dry signal stays clean.
+- CHAOS adds a random drift to the sweep (gentle at 50%); above 60% the read point also jumps to random spots, up to about twice an LFO cycle.
+- SPREAD offsets the right side's LFO; 90° is the classic FV-1 sine/cosine stereo.
+- A fully wet HAVOC is the dry signal plus the swept copy, the way a chorus sums.
 
 ### RESO
 
@@ -300,7 +311,7 @@ Each button and its gate jack share one input, so a gate does exactly what the b
 | SYNC DO | as above | default BYPASS |
 | SYNC | MOMENT / LATCH | default LATCH |
 
-- **SMASH:** +18 dB into Drive A (and at least 35% DRV), Drive B to full, SQUASH to full.
+- **SMASH:** +18 dB into Drive A (and at least 35% DRV), Drive B to full, SQUASH to full. On release SQUASH's compressor goes straight back to where it was, so there's no dip afterwards.
 - **BYPASS:** crossfades to the untouched input (latency-matched, still through SQUASH so levels compare).
 - **KILL LOWS:** HPF up to at least ~250 Hz.
 - **MUTE:** output off (smoothed).
@@ -358,7 +369,7 @@ harness/render make-loop loop.wav         # a stereo test loop
 harness/render in.wav out.wav a.type=FUZZ a.amt=0.7 re=0.6 re.type=MODAL mo=0.5 mo.type=CHAOS
 ```
 
-The tests cover the oversampler null (wet and dry line up to the sample), drive loudness never dropping as DRV rises, SHAPE making a clear difference on every type, HPF self-oscillation level and pitch, every MOTION and RESO type staying finite and bounded, the RESO freeze, BYPASS nulling against the clean input (-97 dB) and the output sources staying in range. The keys accepted on the command line are listed at the top of the file.
+The tests cover the oversampler null (wet and dry line up to the sample), drive loudness never dropping as DRV rises, SHAPE making a clear difference on every type, HPF self-oscillation level and pitch, every MOTION and RESO type staying finite and bounded, HAVOC ringing on past unity feedback and its CRUSH darkening the sweep, SHIFT leaving nothing behind when it's turned down, no level dip after SMASH, the RESO freeze, BYPASS nulling against the clean input (-97 dB) and the output sources staying in range. The keys accepted on the command line are listed at the top of the file.
 
 ## Repo layout
 

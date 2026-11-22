@@ -70,6 +70,7 @@ struct ChainParams
     float inTrimDb = 0.f;
     SquashParams squash;
 
+    bool smash  = false; // SMASH held (the firmware also pushes the drives and SQUASH); SQUASH uses the edges
     bool bypass = false; // crossfade to the untouched input (still through SQUASH, so levels compare)
     bool mute   = false;
 };
@@ -108,6 +109,7 @@ class Chain
         for(int s = 0; s < 2; s++)
             drv_[s].Configure(p.drive[s], os);
         squash_.Configure(p.squash);
+        squash_.SetSmash(p.smash);
         motion_.Configure(p.motion);
         reso_.Configure(p.reso);
         const bool  hpfOff = p.hpfCut < 0.01f;

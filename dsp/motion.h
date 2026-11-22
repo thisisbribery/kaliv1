@@ -16,10 +16,11 @@ enum MotionType
     MOTION_PHASER,   // 6-stage stereo phaser
     MOTION_WARP,     // tape: wow, flutter, drift and dropouts
     MOTION_SHIFT,    // three-band frequency shifter, each band spun by its own offset
+    MOTION_HAVOC,    // FV-1 style chorus with the limits off: huge width, feedback past unity, its own CRUSH clock
     MOTION_NUM_TYPES
 };
-static const char* const kMotionTypeNames[MOTION_NUM_TYPES] = {"FLANGER", "CHAOS", "ENSEMBLE", "PHASER", "WARP", "SHIFT"};
-static const char* const kMotionShort[MOTION_NUM_TYPES]     = {"FLANG", "CHAOS", "ENSMB", "PHASE", "WARP", "SHIFT"};
+static const char* const kMotionTypeNames[MOTION_NUM_TYPES] = {"FLANGER", "CHAOS", "ENSEMBLE", "PHASER", "WARP", "SHIFT", "HAVOC"};
+static const char* const kMotionShort[MOTION_NUM_TYPES]     = {"FLANG", "CHAOS", "ENSMB", "PHASE", "WARP", "SHIFT", "HAVOC"};
 
 struct MotionParams
 {
@@ -29,11 +30,14 @@ struct MotionParams
     float feedback = 0.f;  // -1..1, the page setting
     float spread   = 0.5f; // 0..1 = 0..180 degrees between L and R
     float chaos    = 0.5f; // 0..1 randomness
+    float crush    = 0.f;  // 0..1: HAVOC's own clock, 48 kHz .. 1 kHz (other types ignore it)
 };
 
 inline float MotionRateHz(float r) { return 0.02f * powf(1000.f, clampf(r, 0.f, 1.f)); }
 // SHIFT uses RATE as the glide time instead: 0..1 = 30 ms .. 2.4 s
 inline float MotionGlideSec(float r) { return 0.03f * powf(80.f, clampf(r, 0.f, 1.f)); }
+// HAVOC CRUSH: the engine clock as a fraction of 48 kHz, 1 .. 1/48 (1 kHz)
+inline float HavocClock(float c) { return exp2f(-5.585f * clampf(c, 0.f, 1.f)); }
 
 // SHIFT offsets in Hz for the low / mid / high bands. CHAOS morphs from set A to set B.
 static const float kShiftA[3] = {90.f, -300.f, -1500.f};
@@ -58,7 +62,7 @@ inline float ReadHermite(const float* buf, int w, float d)
 class Motion
 {
   public:
-    static constexpr int kLen = 4096; // 85 ms per channel
+    static constexpr int kLen = 32768; // 680 ms per channel (HAVOC uses all of it; the others stay under 85 ms)
 
     // mem: 2 * kLen floats (SDRAM on the module)
     void Init(float* mem)
@@ -84,6 +88,9 @@ class Motion
                     ap_[c][k] = 0.f;
             }
             ResetShift();
+            hvAcc_ = 1.f;
+            for(int c = 0; c < 2; c++)
+                hvIn1_[c] = hvIn2_[c] = hvOut1_[c] = hvOut2_[c] = hvHold_[c] = hvDcX_[c] = hvDcY_[c] = hvLp_[c] = 0.f;
         }
         const float a = clampf(p.amount, 0.f, 1.f);
         wetTarget_    = a < 0.01f ? 0.f : clampf((a - 0.01f) * 2.04f, 0.f, 1.f);
@@ -98,16 +105,29 @@ class Motion
         chaos_        = clampf(p.chaos, 0.f, 1.f);
         if(type_ == MOTION_SHIFT)
         {
-            // the knob is the lever: shift 0..full offsets over the whole travel, wet in over the first quarter,
-            // FEEDBACK comes in with the knob but is never pushed past the page setting
-            wetTarget_ = a < 0.01f ? 0.f : clampf((a - 0.01f) * 4.f, 0.f, 1.f);
-            fbTarget_  = clampf(p.feedback, -1.f, 1.f) * 0.9f * clampf(a * 2.f, 0.f, 1.f);
+            // the knob is the lever: shift 0..full offsets over the travel, wet in over the first quarter,
+            // FEEDBACK comes in with the knob but is never pushed past the page setting. The bottom 3% is a
+            // dead zone, so a knob that doesn't read a clean zero fully CCW still turns SHIFT right off.
+            const float lev = clampf((a - 0.03f) / 0.97f, 0.f, 1.f);
+            wetTarget_      = clampf(lev * 4.f, 0.f, 1.f);
+            fbTarget_       = clampf(p.feedback, -1.f, 1.f) * 0.9f * clampf(lev * 2.f, 0.f, 1.f);
             for(int b = 0; b < 3; b++)
-                shiftTgt_[b] = a * (kShiftA[b] + (kShiftB[b] - kShiftA[b]) * chaos_);
+                shiftTgt_[b] = lev * (kShiftA[b] + (kShiftB[b] - kShiftA[b]) * chaos_);
             glideCoef_ = 1.f - expf(-1.f / (MotionGlideSec(p.rate) * kSampleRate));
-            float ph   = 2.f * kPi * spread_; // R oscillator phase offset, 0..180 degrees
-            rotC_      = cosf(ph);
-            rotS_      = sinf(ph);
+            spreadAng_ = 2.f * kPi * spread_; // R oscillator phase offset, 0..180 degrees
+        }
+        if(type_ == MOTION_HAVOC)
+        {
+            // the knob is WIDTH: wet in over the first 10%, then the sweep widens 0.2 ms .. 680 ms (exponential).
+            // FEEDBACK is the page setting alone, scaled so the top 13% of it goes past unity and self-oscillates.
+            wetTarget_   = a < 0.01f ? 0.f : clampf((a - 0.01f) * 11.1f, 0.f, 1.f);
+            depthTarget_ = 10.f * powf(kHvMaxW / 10.f, a) / kHvMaxW;
+            fbTarget_    = clampf(p.feedback, -1.f, 1.f) * 1.15f;
+            hvTick_      = HavocClock(p.crush);
+            // anti-alias / smoothing lowpass around the crushed clock (2 poles each side), off at full rate
+            hvLpA_ = hvTick_ >= 0.999f ? 1.f : onePoleCoef(0.4f * hvTick_ * kSampleRate, kSampleRate);
+            // feedback damping: a gentle lowpass at 0.35 of the engine clock keeps the ring from screeching
+            hvDampA_ = onePoleCoef(0.35f * kSampleRate, kSampleRate);
         }
     }
 
@@ -117,9 +137,22 @@ class Motion
     {
         if(!Active())
         {
+            // Off: forget everything, so turning it back up starts clean (no stale glide, oscillator phase,
+            // feedback or old audio in the delay line). The line is cleared a slice per block.
             wet_ = 0.f;
+            if(clearPos_ == 0)
+                ResetIdle();
+            if(clearPos_ < kLen)
+            {
+                int e = clearPos_ + 2048 < kLen ? clearPos_ + 2048 : kLen;
+                for(int c = 0; c < 2; c++)
+                    for(int i = clearPos_; i < e; i++)
+                        buf_[c][i] = 0.f;
+                clearPos_ = e;
+            }
             return;
         }
+        clearPos_ = 0;
         switch(type_)
         {
             case MOTION_FLANGER: Flanger(l, r, n); break;
@@ -127,6 +160,7 @@ class Motion
             case MOTION_ENSEMBLE: Ensemble(l, r, n); break;
             case MOTION_PHASER: Phaser(l, r, n); break;
             case MOTION_SHIFT: Shift(l, r, n); break;
+            case MOTION_HAVOC: Havoc(l, r, n); break;
             default: Warp(l, r, n); break;
         }
     }
@@ -439,12 +473,39 @@ class Motion
         }
     }
 
+    // Everything that carries over between uses (not the LFO clocks)
+    void ResetIdle()
+    {
+        ResetShift();
+        fb_ = 0.f;
+        for(int c = 0; c < 2; c++)
+        {
+            fbState_[c] = tone_[c] = 0.f;
+            for(int k = 0; k < 6; k++)
+                ap_[c][k] = 0.f;
+            hvIn1_[c] = hvIn2_[c] = hvOut1_[c] = hvOut2_[c] = hvHold_[c] = hvDcX_[c] = hvDcY_[c] = hvLp_[c] = 0.f;
+        }
+        hvAcc_ = 1.f;
+    }
+
     void Shift(float* l, float* r, int n)
     {
         const SvfCoefs& lo = xoLoC_;
         const SvfCoefs& hi = xoHiC_;
         const int   fbLen = (int)(0.03f * kSampleRate);
         const float wInc  = 2.f * kPi / kSampleRate;
+        // A band that has (nearly) stopped shifting goes back to being the plain signal: its oscillator is
+        // pulled home to 0 degrees and SPREAD lets go of it, so it can't sit there phase-turned, or with L and
+        // R twisted apart. Below 3 Hz of offset that fades in; at 0 Hz the band is untouched (both sides).
+        float home[3], rc[3], rs[3];
+        for(int b = 0; b < 3; b++)
+        {
+            float moving = clampf(fabsf(shiftCur_[b]) * (1.f / 3.f), 0.f, 1.f);
+            home[b]      = (1.f - moving) * 7e-4f; // ~30 ms back to 0 degrees when fully still
+            float ang    = spreadAng_ * moving;
+            rc[b]        = cosf(ang);
+            rs[b]        = sinf(ang);
+        }
         for(int i = 0; i < n; i++)
         {
             Smooth();
@@ -453,7 +514,9 @@ class Motion
             for(int b = 0; b < 3; b++)
             {
                 shiftCur_[b] += (shiftTgt_[b] - shiftCur_[b]) * glideCoef_;
-                float d  = shiftCur_[b] * wInc, d2 = d * d;
+                // pull towards 0 degrees (from the far side, push one way so it can't balance at 180)
+                float pull = oscC_[b] > 0.f ? oscS_[b] : (oscS_[b] >= 0.f ? 1.f : -1.f);
+                float d  = shiftCur_[b] * wInc - home[b] * pull, d2 = d * d;
                 float cd = 1.f - d2 * (0.5f - d2 * 0.0416667f);
                 float sd = d * (1.f - d2 * (0.1666667f - d2 * 0.0083333f));
                 float c  = oscC_[b] * cd - oscS_[b] * sd;
@@ -493,8 +556,8 @@ class Motion
                     float oc = oscC_[b], os = oscS_[b];
                     if(c) // R: the same oscillator turned by SPREAD
                     {
-                        float t = oc * rotC_ - os * rotS_;
-                        os      = oc * rotS_ + os * rotC_;
+                        float t = oc * rc[b] - os * rs[b];
+                        os      = oc * rs[b] + os * rc[b];
                         oc      = t;
                     }
                     y += br[b] * oc + bi[b] * os;
@@ -506,6 +569,92 @@ class Motion
             }
             w_ = (w_ + 1) & (kLen - 1);
         }
+    }
+
+    // ---- HAVOC ----
+    // After the Havoc Chorus on Erica Synths' Black Hole DSP2 (an FV-1 program), rebuilt from how it behaves; no
+    // code from it. One delay line per side read by a sine LFO, the way an FV-1 chorus does it, with every limit a
+    // normal chorus keeps taken off:
+    //  - WIDTH (the knob) sweeps the read point from 0.5 ms out to as much as 680 ms, so RATE x WIDTH bends the
+    //    pitch from a gentle detune to tape-warp swoops and past that to the read point running backwards.
+    //  - FEEDBACK goes past unity. The delay is a comb; with feedback above 1 it rings on its own and the LFO bends
+    //    the ring: the metallic sound. A soft clip in the loop holds it instead of letting it run away.
+    //  - CRUSH runs the whole engine on a slower clock (48 kHz down to 1 kHz), like lowering the DSP2's DSP clock:
+    //    the delays stretch, the LFO slows, the ring drops in pitch and it all goes dark and aliased. The dry
+    //    signal stays clean.
+    //  - CHAOS: a random drift on the sweep, and above 60% the read point jumps to random spots (splices).
+    static constexpr float kHvMinD = 24.f;                       // 0.5 ms
+    static constexpr float kHvMaxW = (float)kLen - kHvMinD - 8.f; // the widest sweep, in engine ticks
+
+    void Havoc(float* l, float* r, int n)
+    {
+        const float jumpAmt = clampf((chaos_ - 0.6f) * 2.5f, 0.f, 1.f);
+        for(int i = 0; i < n; i++)
+        {
+            Smooth(); // wet, feedback and width glide in real time, whatever the clock
+            float x[2] = {l[i], r[i]};
+            // the input into the engine, lowpassed around the crushed clock
+            float xin[2];
+            for(int c = 0; c < 2; c++)
+            {
+                hvIn1_[c] += hvLpA_ * (x[c] - hvIn1_[c]);
+                hvIn2_[c] += hvLpA_ * (hvIn1_[c] - hvIn2_[c]);
+                xin[c] = hvIn2_[c];
+            }
+            hvAcc_ += hvTick_;
+            if(hvAcc_ >= 1.f)
+            {
+                hvAcc_ -= 1.f;
+                HavocTick(xin, jumpAmt);
+            }
+            // high feedback piles the comb up (and past unity it rings at its own level): take some back out,
+            // about 5 dB at the top, nothing below 60%
+            const float comp = 1.f / (1.f + 1.5f * fmaxf(fabsf(fb_) - 0.6f, 0.f));
+            for(int c = 0; c < 2; c++)
+            {
+                // held between ticks, then smoothed: the slowed-clock sound, dark with some grit left in
+                hvOut1_[c] += hvLpA_ * (hvHold_[c] - hvOut1_[c]);
+                hvOut2_[c] += hvLpA_ * (hvOut1_[c] - hvOut2_[c]);
+                float e = 0.7f * (x[c] + comp * hvOut2_[c]); // a chorus: dry plus the swept copy
+                float o = x[c] + wet_ * (e - x[c]);
+                c ? r[i] = o : l[i] = o;
+            }
+        }
+    }
+
+    // One step of the engine at its own clock
+    inline void HavocTick(const float* xin, float jumpAmt)
+    {
+        Advance(ph_, inc_);
+        // drift: a slow random walk on the sweep position
+        if(--driftCount_ <= 0)
+        {
+            driftCount_  = 4800;
+            driftTarget_ = Rand();
+        }
+        drift_ += (driftTarget_ - drift_) * 0.0002f;
+        // splices: the LFO jumps to a random phase, about twice a cycle at full CHAOS (at least twice a second)
+        if(jumpAmt > 0.f && Rand() > 1.f - jumpAmt * 4.f * fmaxf(inc_, 1.f / kSampleRate))
+            ph_ = 0.5f + 0.5f * Rand();
+        const float w = kHvMaxW * depth_;
+        for(int c = 0; c < 2; c++)
+        {
+            float p = ph_ + (c ? spread_ : 0.f);
+            p -= (float)(p >= 1.f);
+            float s = fastSin01(p) + 0.6f * chaos_ * chaos_ * drift_ * (c ? -1.f : 1.f);
+            if(c == 0)
+                lfoOut_ = clampf(s, -1.f, 1.f);
+            float m = clampf(0.5f + 0.5f * s, 0.f, 1.f);
+            float v = ReadHermite<kLen>(buf_[c], w_, kHvMinD + w * m);
+            // the loop: DC blocked (a ringing comb loves to lock onto DC), damped, soft clipped
+            float d  = v - hvDcX_[c] + 0.995f * hvDcY_[c];
+            hvDcX_[c] = v;
+            hvDcY_[c] = d;
+            hvLp_[c] += hvDampA_ * (d - hvLp_[c]);
+            buf_[c][w_] = xin[c] + fb_ * fastTanh(hvLp_[c]);
+            hvHold_[c]  = v;
+        }
+        w_ = (w_ + 1) & (kLen - 1);
     }
 
     int      type_ = -1;
@@ -527,7 +676,12 @@ class Motion
     float    dcX_[2] = {0.f, 0.f}, dcY_[2] = {0.f, 0.f};
     float    oscC_[3] = {1.f, 1.f, 1.f}, oscS_[3] = {0.f, 0.f, 0.f};
     float    shiftCur_[3] = {0.f, 0.f, 0.f}, shiftTgt_[3] = {0.f, 0.f, 0.f};
-    float    glideCoef_ = 0.001f, rotC_ = 1.f, rotS_ = 0.f;
+    float    glideCoef_ = 0.001f, spreadAng_ = 0.f;
+    int      clearPos_  = kLen; // idle clean-up: kLen = done (the line starts zeroed)
+    // HAVOC
+    float    hvAcc_ = 1.f, hvTick_ = 1.f, hvLpA_ = 1.f, hvDampA_ = 1.f;
+    float    hvIn1_[2] = {}, hvIn2_[2] = {}, hvOut1_[2] = {}, hvOut2_[2] = {}, hvHold_[2] = {};
+    float    hvDcX_[2] = {}, hvDcY_[2] = {}, hvLp_[2] = {};
 };
 
 } // namespace ks
