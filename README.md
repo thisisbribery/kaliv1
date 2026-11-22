@@ -406,6 +406,6 @@ KALI SMASH is licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE.
 - **Forks are welcome** on the same noncommercial terms. Keep the `Required Notice:` line, include or link the licence, and credit Bribery's KALI SMASH.
 - **Make and sell music with it**, including paid gigs, sessions and releases.
 - **Don't sell it.** No selling the firmware, the code, changed versions, pre-flashed modules or paid packs that include it without written permission.
-- **dsp.coffee**, the maker of the Kali, may use it commercially, for example as official Kali firmware.
+- **dsp.coffee**, the maker of the Kali, may use it commercially for free with visible credit to Bribery, for example as official Kali firmware. Anything beyond that needs a written agreement with Bribery.
 
 The licence covers Bribery's own work only. libDaisy, the ST and Arm parts and the Daisy bootloader stay under their own licences. For any other commercial use, contact Bribery through [thisisbribery.com](https://thisisbribery.com).
