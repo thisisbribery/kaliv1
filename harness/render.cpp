@@ -1088,6 +1088,174 @@ static int Test()
         }
     }
 
+    // 14. SMASH from a gate in time with the music. The gate rises 20 ms into each hit (the compressor is already
+    //     at the peak) and falls in the gap after it. The detector used to go back to that peak level and
+    //     release slowly from there, so every gap ducked 5-7 dB. While the gate is low, no 20 ms window may sit
+    //     more than 3 dB below a chain that never smashed, and less than 8% of that time may be over 1 dB down.
+    {
+        printf("\nSMASH from a rhythmic gate:\n");
+        static Chain       A, B;
+        std::vector<float> sl, sr;
+        MakeLoop(sl, sr, 8.f);
+        struct Cfg
+        {
+            float a, b, sq, per, len;
+            int   comp;
+        } cfgs[] = {{0.2f, 0.f, 0.5f, 0.5f, 0.125f, COMP_SLAM},
+                    {0.2f, 0.f, 0.8f, 0.25f, 0.125f, COMP_SLAM},
+                    {0.4f, 0.3f, 1.f, 0.5f, 0.06f, COMP_SLAM},
+                    {0.2f, 0.f, 0.8f, 0.25f, 0.125f, COMP_GLUE}};
+        for(auto& c : cfgs)
+        {
+            A = Chain();
+            A.Init();
+            B = Chain();
+            B.Init();
+            ChainParams p;
+            p.drive[0].type   = DRIVE_TANH;
+            p.drive[1].type   = DRIVE_FOLD;
+            p.drive[0].amount = c.a;
+            p.drive[1].amount = c.b;
+            p.squash.amount   = c.sq;
+            p.squash.comp     = c.comp;
+            ChainMeters m;
+            float       al[48], ar[48], bl[48], br[48];
+            double      e = 0, s = 0;
+            int         w = 0, wins = 0, down = 0;
+            float       lo = 0.f;
+            bool        gated = false;
+            for(size_t i = 0; i + 48 <= sl.size(); i += 48)
+            {
+                float       t = i / 48000.f;
+                bool        g = t > 1.f && t < 7.f && fmodf(t - 1.02f + 100.f * c.per, c.per) < c.len;
+                ChainParams q = p;
+                if(g) // what the firmware does while SMASH is held
+                {
+                    q.smash            = true;
+                    q.drive[0].boostDb = 18.f;
+                    q.drive[0].amount  = fmaxf(q.drive[0].amount, 0.35f);
+                    q.drive[1].amount  = 1.f;
+                    q.squash.amount    = 1.f;
+                    gated              = true;
+                    e = s = 0;
+                    w     = 0;
+                }
+                A.Process(q, &sl[i], &sr[i], al, ar, 48, m);
+                B.Process(p, &sl[i], &sr[i], bl, br, 48, m);
+                if(!g && gated && t < 7.5f)
+                {
+                    for(int k = 0; k < 48; k++)
+                    {
+                        e += al[k] * al[k] + ar[k] * ar[k];
+                        s += bl[k] * bl[k] + br[k] * br[k];
+                    }
+                    if(++w == 20)
+                    {
+                        wins++;
+                        if(s / 1920. > 1e-6) // the reference is above -60 dBFS
+                        {
+                            float db = 10.f * log10f((float)(e / s) + 1e-12f);
+                            lo       = fminf(lo, db);
+                            down += db < -1.f;
+                        }
+                        e = s = 0;
+                        w     = 0;
+                    }
+                }
+            }
+            float pct = 100.f * down / (float)wins;
+            bool  ok  = lo > -3.f && pct < 8.f;
+            printf("DRV A %2.0f B %2.0f SQ %3.0f %s, gate every %3.0f ms for %3.0f: worst %+5.1f dB, %4.1f%% of the gaps over 1 dB down %s\n",
+                   c.a * 100.f, c.b * 100.f, c.sq * 100.f, kCompTypeNames[c.comp], c.per * 1000.f, c.len * 1000.f, lo,
+                   pct, ok ? "ok" : "FAIL");
+            fails += !ok;
+        }
+    }
+
+    // 15. SMASH release with an offset on the drives. A crusher on Drive B after a stage with its OUTPUT up
+    //     passes many times full scale, lopsided, while SMASH is held. When it lets go the DC blocker must not
+    //     sit on that offset: SQUASH's gain turned it into an output stuck at the ceiling for 50-80 ms, which
+    //     through the output's coupling is silence and then the sound snapping back. Measured the way the jack
+    //     carries it (30 Hz high-pass), in 4 ms windows, against the same chain never smashed.
+    {
+        printf("\nSMASH release with an offset on the drives:\n");
+        static Chain       A, B;
+        std::vector<float> sl, sr;
+        MakeLoop(sl, sr, 4.f);
+        for(auto& v : sl)
+            v *= 0.3f;
+        for(auto& v : sr)
+            v *= 0.3f;
+        const int   types[] = {DRIVE_ULAW, DRIVE_JITTER, DRIVE_VINTAGE};
+        const float trims[] = {24.f, 12.f};
+        for(int ty : types)
+            for(float trim : trims)
+            {
+                int worst = 0;
+                for(float t1 = 2.6f; t1 < 3.3f; t1 += 0.07f)
+                {
+                    A = Chain();
+                    A.Init();
+                    B = Chain();
+                    B.Init();
+                    ChainParams p;
+                    p.drive[0].type   = DRIVE_TANH;
+                    p.drive[1].type   = ty;
+                    p.drive[0].trimDb = trim;
+                    p.drive[1].trimDb = 24.f;
+                    p.squash.amount   = 0.73f;
+                    p.squash.comp     = COMP_GLUE;
+                    ChainMeters m;
+                    float       al[48], ar[48], bl[48], br[48];
+                    float       za = 0.f, zb = 0.f;
+                    const float k = 1.f - expf(-2.f * kPi * 30.f / 48000.f);
+                    double      e = 0, s = 0;
+                    int         w = 0, run = 0;
+                    for(size_t i = 0; i + 48 <= sl.size() && i / 48000.f < t1 + 0.2f; i += 48)
+                    {
+                        float       t = i / 48000.f;
+                        ChainParams q = p;
+                        if(t >= 2.1f && t < t1)
+                        {
+                            q.smash            = true;
+                            q.drive[0].boostDb = 18.f;
+                            q.drive[0].amount  = fmaxf(q.drive[0].amount, 0.35f);
+                            q.drive[1].amount  = 1.f;
+                            q.squash.amount    = 1.f;
+                        }
+                        A.Process(q, &sl[i], &sr[i], al, ar, 48, m);
+                        B.Process(p, &sl[i], &sr[i], bl, br, 48, m);
+                        for(int j = 0; j < 48; j++)
+                        {
+                            za += k * (al[j] - za);
+                            zb += k * (bl[j] - zb);
+                            float a = al[j] - za, b = bl[j] - zb;
+                            e += a * a;
+                            s += b * b;
+                        }
+                        if(++w == 4)
+                        {
+                            float da = 10.f * log10f((float)e / 192.f + 1e-12f);
+                            float db = 10.f * log10f((float)s / 192.f + 1e-12f);
+                            if(t >= t1 && da < -30.f && da < db - 12.f)
+                            {
+                                run += 4;
+                                worst = run > worst ? run : worst;
+                            }
+                            else
+                                run = 0;
+                            e = s = 0;
+                            w     = 0;
+                        }
+                    }
+                }
+                bool ok = worst <= 12;
+                printf("Drive A TANH OUTPUT +%2.0f dB, Drive B %-5s OUTPUT +24 dB: longest silence after release %3d ms %s\n",
+                       trim, kDriveTypeNames[ty], worst, ok ? "ok" : "FAIL");
+                fails += !ok;
+            }
+    }
+
     printf("\n%s (%d failures)\n", fails ? "FAILED" : "all tests pass", fails);
     return fails ? 1 : 0;
 }

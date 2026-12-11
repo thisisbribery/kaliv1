@@ -126,9 +126,11 @@ struct OnePole
 struct DcBlock
 {
     float x1 = 0.f, y1 = 0.f;
-    float Process(float x)
+    static constexpr float kSlow = 0.9987f; // ~10 Hz
+    static constexpr float kFast = 0.9794f; // ~160 Hz: forgets an offset in a few ms (after a SMASH)
+    float Process(float x, float r = kSlow)
     {
-        float y = x - x1 + 0.9987f * y1;
+        float y = x - x1 + r * y1;
         x1      = x;
         y1      = y;
         return y;

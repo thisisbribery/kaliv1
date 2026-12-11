@@ -66,7 +66,8 @@ class DriveStage
     static constexpr int kBufLen = 1024; // XOR copy and TAPE wobble, per channel (5.3 ms at 4x)
 
     // os = oversampling factor the stage runs at (4, or 1 with oversampling off)
-    void Configure(const DriveParams& p, int os)
+    // fast = glide gain and wet ten times quicker (1 ms): the chain asks for it as SMASH lets go
+    void Configure(const DriveParams& p, int os, bool fast = false)
     {
         if(p.type != type_)
             ResetState();
@@ -75,7 +76,7 @@ class DriveStage
         const float a = p.amount, s = clampf(p.shape, 0.f, 1.f);
         const float rate = kSampleRate * (float)os;
         invOs_           = 1.f / (float)os;
-        smooth_          = 0.002f * invOs_;
+        smooth_          = (fast ? 0.02f : 0.002f) * invOs_;
         wetTarget_       = (type_ == DRIVE_OFF) ? 0.f : clampf(a / 0.02f, 0.f, 1.f);
         const float t    = clampf((a - 0.02f) / 0.98f, 0.f, 1.f);
         const bool  hiGain = type_ == DRIVE_FUZZ || type_ == DRIVE_DIST || type_ == DRIVE_METAL;

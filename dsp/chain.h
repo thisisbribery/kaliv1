@@ -106,8 +106,21 @@ class Chain
     {
         // per-block configuration
         const int os = p.oversample ? 4 : 1;
+        // SMASH letting go. While it's held the drives can sit on a large offset (a crusher after a stage with
+        // its OUTPUT up passes many times full scale), which the DC blocker takes out. On release that offset
+        // fades with the drives, but the blocker remembers it for another 100 ms and SQUASH's gain turns what
+        // is left into an output stuck at the ceiling: silence, then the sound snapping back. So for 12 ms the
+        // drives glide back ten times faster and the blocker forgets ten times faster, wet and dry alike.
+        if(smashWas_ && !p.smash)
+            relFast_ = (int)(0.012f * kSampleRate);
+        if(p.smash)
+            relFast_ = 0;
+        smashWas_       = p.smash;
+        const bool fast = relFast_ > 0;
+        relFast_        = relFast_ > n ? relFast_ - n : 0;
+        const float dcTarget = fast ? DcBlock::kFast : DcBlock::kSlow;
         for(int s = 0; s < 2; s++)
-            drv_[s].Configure(p.drive[s], os);
+            drv_[s].Configure(p.drive[s], os, fast);
         squash_.Configure(p.squash);
         squash_.SetSmash(p.smash);
         motion_.Configure(p.motion);
@@ -179,8 +192,9 @@ class Chain
             rl[i]    = rawDelay_[0].Process(xl, kLatency); // the untouched input, for BYPASS
             rr[i]    = rawDelay_[1].Process(xr, kLatency);
             float a  = p.filtersAll ? hl[i] : xl, b = p.filtersAll ? hr[i] : xr;
-            dl[i]    = dcDry_[0].Process(dryDelay_[0].Process(a, kLatency)); // same DC blocker as wet: no
-            dr[i]    = dcDry_[1].Process(dryDelay_[1].Process(b, kLatency)); // low-end phase shift between them
+            dcDryR_ += (dcTarget - dcDryR_) * 0.02f;
+            dl[i]    = dcDry_[0].Process(dryDelay_[0].Process(a, kLatency), dcDryR_); // same DC blocker as wet: no
+            dr[i]    = dcDry_[1].Process(dryDelay_[1].Process(b, kLatency), dcDryR_); // low-end phase shift between them
         }
 
         // MOTION / RESO set to PRE: on the wet path only, before the drives
@@ -211,8 +225,9 @@ class Chain
         // DC blocker and LPF on wet, LPF on dry too when FILTERS = ALL
         for(int i = 0; i < n; i++)
         {
-            hl[i] = lpf_[0].Process(dc_[0].Process(hl[i]), lpfG, lres, p.lpf24, false);
-            hr[i] = lpf_[1].Process(dc_[1].Process(hr[i]), lpfG, lres, p.lpf24, false);
+            dcR_ += (dcTarget - dcR_) * 0.02f;
+            hl[i] = lpf_[0].Process(dc_[0].Process(hl[i], dcR_), lpfG, lres, p.lpf24, false);
+            hr[i] = lpf_[1].Process(dc_[1].Process(hr[i], dcR_), lpfG, lres, p.lpf24, false);
             if(p.filtersAll)
             {
                 dl[i] = lpfDry_[0].Process(dl[i], lpfG, lres, p.lpf24, false);
@@ -267,6 +282,9 @@ class Chain
     DriveStage    drv_[2];
     Delay<64>     dryDelay_[2], wetDelay_[2], rawDelay_[2];
     DcBlock       dc_[2], dcDry_[2];
+    float         dcR_ = DcBlock::kSlow, dcDryR_ = DcBlock::kSlow;
+    int           relFast_  = 0;
+    bool          smashWas_ = false;
     Squash        squash_;
     Motion        motion_;
     Reso          reso_;
