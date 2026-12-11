@@ -133,6 +133,20 @@ class Motion
 
     bool Active() const { return wetTarget_ > 0.f || wet_ > 1e-4f; }
 
+#ifdef KS_DEBUG
+    void Debug(float& wet, float& wetT, float& fb, float* shift, float* angDeg) const
+    {
+        wet  = wet_;
+        wetT = wetTarget_;
+        fb   = fb_;
+        for(int b = 0; b < 3; b++)
+        {
+            shift[b]  = shiftCur_[b];
+            angDeg[b] = atan2f(oscS_[b], oscC_[b]) * (180.f / kPi);
+        }
+    }
+#endif
+
     void ProcessBlock(float* l, float* r, int n)
     {
         if(!Active())

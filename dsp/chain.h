@@ -81,12 +81,30 @@ inline float LpfHz(float knob) { return 20.f * powf(20000.f / 20.f, clampf(knob,
 inline float HpfClose(float knob) { return clampf((1.f - knob) / 0.03f, 0.f, 1.f); }
 inline float LpfClose(float knob) { return clampf(knob / 0.03f, 0.f, 1.f); }
 
+#ifdef KS_DEBUG
+// Diagnostic build only: L/R sums at six points down the chain (0 input, 1 into the drives, 2 after drives
+// + DC + LPF, 3 after MOTION POST, 4 after RESO POST, 5 output) and a few internal values, read over USB.
+struct ChainDebug
+{
+    float ll[6] = {}, rr[6] = {}, lr[6] = {};
+    float motWet = 0.f, motWetT = 0.f, motFb = 0.f, motShift[3] = {}, motAng[3] = {};
+    int   motActive = 0;
+    float drvWet[2] = {}, drvGain[2] = {}, sqGain = 0.f, sqEnv = 0.f;
+};
+#endif
+
 struct ChainMeters
 {
     float bite      = 0.f; // 0..1
     float grDb      = 0.f;
     float lfo       = 0.f; // MOTION's LFO, -1..1
 };
+
+#ifdef KS_DEBUG
+#define KS_TAP(k, l, r) Tap(k, l, r, n)
+#else
+#define KS_TAP(k, l, r)
+#endif
 
 class Chain
 {
@@ -155,6 +173,7 @@ class Chain
 
         float hl[kMaxBlock], hr[kMaxBlock], dl[kMaxBlock], dr[kMaxBlock], rl[kMaxBlock], rr[kMaxBlock];
         float ul[4 * kMaxBlock], ur[4 * kMaxBlock];
+        KS_TAP(0, inL, inR);
 
         // HPF (fully CCW sits at 10 Hz: effectively off, and no click when it comes in), dry branch
         for(int i = 0; i < n; i++)
@@ -203,6 +222,7 @@ class Chain
         if(p.resoPre)
             reso_.ProcessBlock(hl, hr, n);
 
+        KS_TAP(1, hl, hr);
         // wet: drives, 4x oversampled (or at 1x with the same delay, so the blend never shifts)
         if(p.oversample)
         {
@@ -236,10 +256,13 @@ class Chain
         }
 
         // MOTION / RESO set to POST
+        KS_TAP(2, hl, hr);
         if(!p.motionPre)
             motion_.ProcessBlock(hl, hr, n);
+        KS_TAP(3, hl, hr);
         if(!p.resoPre)
             reso_.ProcessBlock(hl, hr, n);
+        KS_TAP(4, hl, hr);
 
         for(int i = 0; i < n; i++)
         {
@@ -273,7 +296,36 @@ class Chain
         m.bite = bite_;
         m.grDb = squash_.GainReductionDb();
         m.lfo  = motion_.Lfo();
+        KS_TAP(5, outL, outR);
+#ifdef KS_DEBUG
+        motion_.Debug(dbg.motWet, dbg.motWetT, dbg.motFb, dbg.motShift, dbg.motAng);
+        dbg.motActive = motion_.Active();
+        for(int s = 0; s < 2; s++)
+        {
+            dbg.drvWet[s]  = drv_[s].DbgWet();
+            dbg.drvGain[s] = drv_[s].DbgGain();
+        }
+        dbg.sqGain = squash_.DbgGain();
+        dbg.sqEnv  = squash_.DbgEnv();
+#endif
     }
+
+#ifdef KS_DEBUG
+    ChainDebug dbg;
+    inline void Tap(int k, const float* l, const float* r, int n)
+    {
+        float a = 0.f, b = 0.f, c = 0.f;
+        for(int i = 0; i < n; i++)
+        {
+            a += l[i] * l[i];
+            b += r[i] * r[i];
+            c += l[i] * r[i];
+        }
+        dbg.ll[k] += a;
+        dbg.rr[k] += b;
+        dbg.lr[k] += c;
+    }
+#endif
 
   private:
     Ms20Hpf       hpf_[2];

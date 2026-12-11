@@ -226,7 +226,7 @@ Both stages use the same list, so any pairing works: TANH into FOLD, FUZZ into C
 | FOLD | Folds back from the ceiling; brutal |
 
 - **Page settings:**
-  - CEILING: -12 to 0 dBFS.
+  - CEILING: -12 to -4 dBFS (-4 is `kSafeOutDb`, the most the output may reach; see the safe output level note at the end).
   - ATTACK.
   - RELEASE.
   - SC HPF: the compressor ignores lows below this.
@@ -539,3 +539,4 @@ Two fixes from Mitch's playing (test7's HAVOC is in the same build; test7 was ne
   - The knob's bottom 3% is a dead zone for SHIFT, so a knob that reads slightly above zero fully CCW still turns it off.
 - SMASH release dip. SMASH pushes SQUASH to full, so on release the compressor's detector sat at the smashed level and released from there (150 ms GLUE / 60 ms SLAM): up to -10 dB for ~250 ms with transients dulled. Now Squash::SetSmash remembers the detector level when SMASH goes on and holds the detector no higher than that for 80 ms after release. ChainParams.smash carries the flag; the firmware sets it.
 - Harness test 12: SHIFT full then down to 2%, and full/off/30% vs straight to 30%, null to -200 dB (old code: -27 dB and +3 dB); a mono 80 Hz sine with the low band at 0 Hz keeps L = R at 80 Hz (-72 dB side vs 0 dB before). Test 13: after a 1 s SMASH, no 50 ms window dips (was -3 to -10 dB); worst is a +1.1 dB SMASH tail in the 50-100 ms window on SLAM.
+- Safe output level (phase 4 test11). With CEILING at -1 dB, holding SMASH with SHIFT up could leave one channel flipped: inverted against the other, compressed, distorted differently, the stereo image collapsed, and it stayed that way after SMASH and SHIFT were back at zero until playback stopped or the cable was pulled. A diagnostic build (`make DIAG=1`, level and L/R correlation at six points of the chain over USB serial) read the firmware's own output as in phase and equal throughout every hang, so the flip is in the analog path after the converter, set off by a signal pinned at the top of its range. Which stage latches (the Kali's output or the interface input it fed) was not settled. On hardware: -1 dB hangs (4 of 10 pushes), -2 dB rarely (1 of 14), -3 dB (0 of 7) and -6 dB (0 of 18) never. Now `kSafeOutDb = -4` in squash.h: the clipper's ceiling can't be set above it, the last clamp in SQUASH sits there instead of at the converter's limit (so OUT can't lift past it either), the CEILING menu runs -12 to -4 with -4 the default, and saved settings above it are pulled down on load. Costs 3 dB of peak level against test10. Harness test 23 holds SMASH with SHIFT up on every clip type, also with CEILING 0 and OUT +6 asked for, and checks the peak; the bench's level-measuring tests set `limitDb = 0` to see past it.

@@ -2,7 +2,8 @@
 //
 // Knob fully CCW: unity gain, the compressor's ratio is 1 (idle) and the clipper only catches overs
 // above its knee, so it's transparent. Turning up pushes 0..+24 dB into the compressor (whose ratio
-// ramps in over the first third) and then into the clipper. The output can't pass the ceiling.
+// ramps in over the first third) and then into the clipper. The output can't pass the ceiling, and the
+// ceiling can't pass kSafeOutDb.
 #pragma once
 #include "util.h"
 
@@ -28,13 +29,21 @@ enum ClipType
 };
 static const char* const kClipTypeNames[CLIP_NUM_TYPES] = {"SOFT", "TANH", "HARD", "TAPE", "FOLD"};
 
+// The most the output may reach, dBFS. A signal pinned any higher (SMASH with SHIFT up, on an already
+// clipped mix) can tip one channel of the analog stage after the converter into a flipped, distorted state
+// that holds until it sees silence: the stereo image collapses and stays that way. Measured on hardware
+// 2026-12-11 with the ceiling at -1 dB (hangs), -2 dB (rarely), -3 dB and -6 dB (never). One dB of margin.
+static constexpr float kSafeOutDb = -4.f;
+
 struct SquashParams
 {
     float amount    = 0.f; // 0..1, mini knob
     int   comp      = COMP_GLUE;
     int   clip      = CLIP_TANH;
-    float ceilingDb = -1.f; // -12..0
-    float outDb     = 0.f;  // -24..+6
+    float ceilingDb = kSafeOutDb; // -12..kSafeOutDb
+    float outDb     = 0.f;        // -24..+6
+    float limitDb   = kSafeOutDb; // nothing leaves above this, whatever CEILING and OUT say (0 = the
+                                  // converter's own limit; only the bench tests that measure levels use that)
 };
 
 class Squash
@@ -46,7 +55,8 @@ class Squash
         gainTarget_ = dbToGain(24.f * powf(s, 1.5f));
         comp_       = p.comp;
         clip_       = p.clip;
-        ceil_       = dbToGain(clampf(p.ceilingDb, -12.f, 0.f)) * 0.999f;
+        lim_        = dbToGain(clampf(p.limitDb, -12.f, 0.f)) * 0.999f;
+        ceil_       = fminf(dbToGain(clampf(p.ceilingDb, -12.f, 0.f)) * 0.999f, lim_);
         invCeil_    = 1.f / ceil_;
         outTarget_  = dbToGain(p.outDb);
         float ramp  = clampf(s * 3.f, 0.f, 1.f);
@@ -117,12 +127,16 @@ class Squash
 
         l = Clip(l) * out_;
         r = Clip(r) * out_;
-        // the converter's own limit
-        l = clampf(l, -0.999f, 0.999f);
-        r = clampf(r, -0.999f, 0.999f);
+        // the safe output level (OUT can lift what the clipper let through, never past this)
+        l = clampf(l, -lim_, lim_);
+        r = clampf(r, -lim_, lim_);
     }
 
     float GainReductionDb() const { return grDb_; }
+#ifdef KS_DEBUG
+    float DbgGain() const { return gain_; }
+    float DbgEnv() const { return envDb_; }
+#endif
 
     // SMASH edges (once per block). SMASH throws everything at the compressor, so when it lets go the detector
     // is still up at the smashed level and would take a few hundred ms to release: a dip in level, transients
@@ -174,7 +188,7 @@ class Squash
 
     int     comp_ = COMP_GLUE, clip_ = CLIP_TANH;
     float   gain_ = 1.f, gainTarget_ = 1.f, out_ = 1.f, outTarget_ = 1.f;
-    float   ceil_ = 0.89f, invCeil_ = 1.f / 0.89f;
+    float   ceil_ = 0.63f, invCeil_ = 1.f / 0.63f, lim_ = 0.63f;
     float   makeup_ = 1.f, makeupTarget_ = 1.f, guardEnv_ = 0.f, guard_ = 0.f;
     float   thrDb_ = -10.f, slope_ = 0.f, att_ = 0.f, rel_ = 0.f, envDb_ = -120.f, grDb_ = 0.f;
     float   envPre_ = -120.f;

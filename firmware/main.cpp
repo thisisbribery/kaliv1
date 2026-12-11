@@ -40,7 +40,7 @@ struct Settings
     int mixLaw = 0, mixBase = 0, inTrim = 0;
     int motType = ks::MOTION_FLANGER, motRate = 30, motFb = 0, motSpread = 90, motChaos = 50, motPos = 0, motBase = 0;
     int resType = ks::RESO_COMB, resNote = 48, resColor = 50, resDamp = 30, resDetune = 10, resPos = 0, resFreeze = 0;
-    int comp = ks::COMP_GLUE, clip = ks::CLIP_TANH, ceiling = -1, out = 0;
+    int comp = ks::COMP_GLUE, clip = ks::CLIP_TANH, ceiling = -4, out = 0; // ceiling: ks::kSafeOutDb
     int meterSpeed = 0, meterSrc = 0, oversample = 1, knobPop = 1;
     int outSrc[6] = {ks::SRC_ENV_LOW, ks::SRC_ENV_FULL, ks::SRC_ENV_HIGH, ks::SRC_BITE, ks::SRC_MOTION_LFO, ks::SRC_CHAOS_X};
     int outPol[6] = {ks::POL_POS, ks::POL_POS, ks::POL_POS, ks::POL_POS, ks::POL_BIPOLAR, ks::POL_BIPOLAR};
@@ -164,7 +164,7 @@ ParamDef pMix[] = {P("LAW", mixLaw, 0, 1, 0, kLawNames, ""), P("IN TRIM", inTrim
                    P("CV BASE", mixBase, 0, 100, 0, nullptr, "%")};
 ParamDef pSquash[] = {P("COMP", comp, 0, ks::COMP_NUM_TYPES - 1, ks::COMP_GLUE, ks::kCompTypeNames, ""),
                       P("CLIP", clip, 0, ks::CLIP_NUM_TYPES - 1, ks::CLIP_TANH, ks::kClipTypeNames, ""),
-                      P("CEILING", ceiling, -12, 0, -1, nullptr, " dB"), P("OUT", out, -24, 6, 0, nullptr, " dB")};
+                      P("CEILING", ceiling, -12, -4, -4, nullptr, " dB"), P("OUT", out, -24, 6, 0, nullptr, " dB")};
 static void FmtSlot(char* s, int n, int v);
 static void FmtVolts(char* s, int n, int v)
 {
@@ -309,6 +309,86 @@ struct EncEvents
 };
 EncEvents eventsL, eventsR;
 
+#ifdef KS_DEBUG
+// ---------------------------------------------------------------- diagnostic build: state over USB serial
+ks::ChainDebug dgSnap;
+volatile int   dgSeq = 0;
+int            dgBlocks = 0, dgSmash = 0, dgGate = 0, dgSnapSmash = 0, dgSnapGate = 0;
+float          dgK6Min = 1.f, dgK6Max = 0.f, dgSnapK6Min = 0.f, dgSnapK6Max = 0.f, dgSnapGr = 0.f;
+static int     DgDb(float ms) { return (int)lrintf(100.f * log10f(ms / 4800.f + 1e-12f)); } // dB x 10 of a 100 ms sum
+static int     DgCorr(float lr, float ll, float rr) { return (int)lrintf(100.f * lr / sqrtf(ll * rr + 1e-20f)); }
+static int     DgI(float v, float k) { return (int)lrintf(v * k); }
+// one short line per call (the logger's buffer is 128 characters), a few ms apart
+static void DgPrint(uint32_t now)
+{
+    static int      seen = 0, step = 5, lines = 0;
+    static uint32_t tLast = 0;
+    static ks::ChainDebug d;
+    static int      smash, gate, gr, k6a, k6b;
+    if(step >= 5)
+    {
+        if(dgSeq == seen)
+            return;
+        __disable_irq();
+        seen  = dgSeq;
+        d     = dgSnap;
+        smash = dgSnapSmash;
+        gate  = dgSnapGate;
+        gr    = DgI(dgSnapGr, 10.f);
+        k6a   = DgI(dgSnapK6Min, 1000.f);
+        k6b   = DgI(dgSnapK6Max, 1000.f);
+        __enable_irq();
+        step = 0;
+    }
+    if(now - tLast < 4)
+        return;
+    tLast = now;
+    switch(step++)
+    {
+        case 0:
+            hw.PrintLine("A,%d,%d,%d,%d,%d,%d,%d", (int)now, k6a, k6b, smash, gate, (int)(cpu.GetAvgCpuLoad() * 100.f),
+                         (int)(cpu.GetMaxCpuLoad() * 100.f));
+            break;
+        case 1:
+            hw.PrintLine("T,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d", (int)now, DgDb(d.ll[0]), DgDb(d.rr[0]),
+                         DgCorr(d.lr[0], d.ll[0], d.rr[0]), DgDb(d.ll[1]), DgDb(d.rr[1]), DgCorr(d.lr[1], d.ll[1], d.rr[1]),
+                         DgDb(d.ll[2]), DgDb(d.rr[2]), DgCorr(d.lr[2], d.ll[2], d.rr[2]));
+            break;
+        case 2:
+            hw.PrintLine("U,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d", (int)now, DgDb(d.ll[3]), DgDb(d.rr[3]),
+                         DgCorr(d.lr[3], d.ll[3], d.rr[3]), DgDb(d.ll[4]), DgDb(d.rr[4]), DgCorr(d.lr[4], d.ll[4], d.rr[4]),
+                         DgDb(d.ll[5]), DgDb(d.rr[5]), DgCorr(d.lr[5], d.ll[5], d.rr[5]));
+            break;
+        case 3:
+            hw.PrintLine("M,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d", (int)now, d.motActive, DgI(d.motWet, 1000.f),
+                         DgI(d.motWetT, 1000.f), DgI(d.motFb, 1000.f), DgI(d.motShift[0], 10.f), DgI(d.motShift[1], 10.f),
+                         DgI(d.motShift[2], 10.f), DgI(d.motAng[0], 1.f), DgI(d.motAng[1], 1.f), DgI(d.motAng[2], 1.f));
+            break;
+        default:
+            hw.PrintLine("G,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d", (int)now, DgI(d.drvWet[0], 1000.f),
+                         DgI(d.drvWet[1], 1000.f), DgI(20.f * log10f(d.drvGain[0] + 1e-9f), 10.f),
+                         DgI(20.f * log10f(d.drvGain[1] + 1e-9f), 10.f), DgI(20.f * log10f(d.sqGain + 1e-9f), 10.f),
+                         DgI(d.sqEnv, 10.f), gr, DgI(knob[1], 1000.f), DgI(knob[2], 1000.f), DgI(knob[3], 1000.f),
+                         DgI(knob[4], 1000.f), DgI(knob[0], 1000.f), DgI(knob[5], 1000.f), DgI(knob[7], 1000.f),
+                         DgI(miniL, 1000.f) * 1000 + DgI(miniR, 1000.f));
+            if(++lines % 20 == 0)
+                step = -2; // every 2 s: the settings too
+            break;
+        case -2:
+            hw.PrintLine("S,%d,mot,%d,%d,%d,%d,%d,%d,%d,%d", (int)now, S.motType, S.motRate, S.motFb, S.motSpread,
+                         S.motChaos, S.motPos, S.motBase, S.motCrush);
+            break;
+        case -1:
+            hw.PrintLine("S,%d,drv,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,sq,%d,%d,%d,%d,x,%d,%d,%d,%d,%d,%d", (int)now,
+                         S.drvType[0], S.drvType[1], S.stereo[0], S.stereo[1], S.trim[0], S.trim[1], S.stageMix[0],
+                         S.stageMix[1], S.bias[0], S.bias[1], S.tone[0], S.tone[1], S.comp, S.clip, S.ceiling, S.out,
+                         S.resType, S.resPos, S.filters, S.oversample, S.frzDo, S.frzMode);
+            step = 5;
+            break;
+    }
+}
+#endif
+
 // ---------------------------------------------------------------- audio
 static float Knob(int i, int basePct)
 {
@@ -390,6 +470,7 @@ static void AudioCallback(AudioHandle::InputBuffer in, AudioHandle::OutputBuffer
     p.squash.comp      = S.comp;
     p.squash.clip      = S.clip;
     p.squash.ceilingDb = (float)S.ceiling;
+    p.squash.limitDb   = ks::kSafeOutDb;
     p.squash.outDb     = (float)S.out;
 
     // FREEZE and SYNC: each button and its gate jack share one input. MOMENT = on while high,
@@ -424,6 +505,28 @@ static void AudioCallback(AudioHandle::InputBuffer in, AudioHandle::OutputBuffer
     chain.Process(p, in[0], in[1], out[0], out[1], (int)size, m);
     bite = m.bite;
     grDb = m.grDb;
+#ifdef KS_DEBUG
+    // every 100 ms hand the main loop a snapshot to print
+    dgK6Min = fminf(dgK6Min, knob[6]);
+    dgK6Max = fmaxf(dgK6Max, knob[6]);
+    dgSmash += p.smash ? 1 : 0;
+    dgGate += g[0] ? 1 : 0;
+    if(++dgBlocks >= 100)
+    {
+        dgSnap       = chain.dbg;
+        dgSnapK6Min  = dgK6Min;
+        dgSnapK6Max  = dgK6Max;
+        dgSnapSmash  = dgSmash;
+        dgSnapGate   = dgGate;
+        dgSnapGr     = m.grDb;
+        for(int k = 0; k < 6; k++)
+            chain.dbg.ll[k] = chain.dbg.rr[k] = chain.dbg.lr[k] = 0.f;
+        dgBlocks = dgSmash = dgGate = 0;
+        dgK6Min  = 1.f;
+        dgK6Max  = 0.f;
+        dgSeq    = dgSeq + 1;
+    }
+#endif
 
     // CV outs: LFO 1-4 on the DAC7554, 5-6 on the Patch SM's own DAC. -1..1 = -5..+5 V; only changed
     // values go out over SPI.
@@ -826,6 +929,9 @@ int main(void)
     hw.WriteCvOut(patch_sm::CV_OUT_1, 2.5f);
     hw.WriteCvOut(patch_sm::CV_OUT_2, 2.5f);
 
+#ifdef KS_DEBUG
+    hw.StartLog(false);
+#endif
     hw.StartAdc();
     hw.StartAudio(AudioCallback);
 
@@ -838,6 +944,9 @@ int main(void)
         uint32_t now = System::GetNow();
         HandleEvents(seenTL, seenTR, seenCL, seenCR, seenHL, seenHR);
         KnobPop(now);
+#ifdef KS_DEBUG
+        DgPrint(now);
+#endif
 
         static uint32_t tCpu = 0;
         if(now - tCpu >= 500)

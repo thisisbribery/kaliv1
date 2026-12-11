@@ -226,6 +226,11 @@ class DriveStage
         }
     }
 
+#ifdef KS_DEBUG
+    float DbgWet() const { return sh_.wet; }
+    float DbgGain() const { return sh_.gain; }
+#endif
+
     float TakeBite()
     {
         float b  = biteIn_ > 1e-9f ? clampf(biteErr_ / biteIn_, 0.f, 1.f) : 0.f;

@@ -21,7 +21,7 @@ Plus: six CV outs that follow the music (envelopes, transients, LFOs, chaos), tw
 
 **Support:** find it useful? [Buy me a coffee on Ko-fi](https://ko-fi.com/thisisbribery).
 
-**Status:** phase 4 test10 (MOTION HAVOC, SHIFT that never sticks, no level dip or blink of silence after SMASH). Every block is in and has been played on hardware. Phase 5 (KNOB MAP, polish) is next.
+**Status:** phase 4 test11 (MOTION HAVOC, SHIFT that never sticks, no level dip or blink of silence after SMASH, output held to -4 dBFS so SMASH with SHIFT up can no longer flip one channel). Every block is in and has been played on hardware. Phase 5 (KNOB MAP, polish) is next.
 
 ## Contents
 
@@ -260,7 +260,7 @@ The master section after MIX, so it acts on the blended signal, dry included. Th
 |---|---|---|
 | COMP | OFF / GLUE / SLAM | GLUE: -10 dB, 2.5:1, 10/150 ms. SLAM: -18 dB, 20:1, 0.5/60 ms. Both with static make-up |
 | CLIP | SOFT / TANH / HARD / TAPE / FOLD | the master clipper's curve |
-| CEILING | -12 to 0 dB | where the clipper tops out |
+| CEILING | -12 to -4 dB | where the clipper tops out. -4 dB is the most the output is allowed to reach, whatever OUT is set to: any hotter and SMASH with SHIFT up could tip one channel of the output path into a flipped, distorted state until it saw silence |
 | OUT | -24 to +6 dB | final level |
 
 ### CV OUTS
@@ -369,7 +369,7 @@ harness/render make-loop loop.wav         # a stereo test loop
 harness/render in.wav out.wav a.type=FUZZ a.amt=0.7 re=0.6 re.type=MODAL mo=0.5 mo.type=CHAOS
 ```
 
-The tests cover the oversampler null (wet and dry line up to the sample), drive loudness never dropping as DRV rises, SHAPE making a clear difference on every type, HPF self-oscillation level and pitch, every MOTION and RESO type staying finite and bounded, HAVOC ringing on past unity feedback and its CRUSH darkening the sweep, SHIFT leaving nothing behind when it's turned down, no level dip after SMASH (held, or fired by a gate in time with the music), no silence after SMASH with crushers and OUTPUT up, the RESO freeze, BYPASS nulling against the clean input (-97 dB) and the output sources staying in range. The keys accepted on the command line are listed at the top of the file.
+The tests cover the oversampler null (wet and dry line up to the sample), drive loudness never dropping as DRV rises, SHAPE making a clear difference on every type, HPF self-oscillation level and pitch, every MOTION and RESO type staying finite and bounded, HAVOC ringing on past unity feedback and its CRUSH darkening the sweep, SHIFT leaving nothing behind when it's turned down, no level dip after SMASH (held, or fired by a gate in time with the music), no silence after SMASH with crushers and OUTPUT up, the output never passing -4 dBFS (SMASH held, SHIFT up, any clip type, CEILING and OUT asked for more), the RESO freeze, BYPASS nulling against the clean input (-97 dB) and the output sources staying in range. The keys accepted on the command line are listed at the top of the file.
 
 ## Repo layout
 

@@ -7,7 +7,7 @@
 // Keys: mo mo.type mo.rate mo.fb mo.spread mo.chaos mo.crush mo.pre re re.type re.note re.color re.damp re.detune
 //       re.freeze re.pre hpf res hdrv hfm hfm.src hspread hsfm hsfm.src hpf24 lpf lres lpf24 all(0/1) os(0/1) mix eqpow trim
 //       a.type a.amt a.shape a.tone a.bias a.stereo a.mix a.trim  (same for b.)
-//       sq sq.comp sq.clip sq.ceil sq.out
+//       sq sq.comp sq.clip sq.ceil sq.out sq.limit
 // Types by name: a.type=TANH, sq.comp=GLUE, sq.clip=TANH, a.stereo=SIDE
 #include "../dsp/chain.h"
 #include "../dsp/outs.h"
@@ -240,6 +240,7 @@ static void SetParam(ChainParams& p, const char* kv)
     else if(k == "sq.clip") p.squash.clip = Lookup(v, kClipTypeNames, CLIP_NUM_TYPES);
     else if(k == "sq.ceil") p.squash.ceilingDb = f;
     else if(k == "sq.out") p.squash.outDb = f;
+    else if(k == "sq.limit") p.squash.limitDb = f;
     else if(k.size() > 2 && (k[0] == 'a' || k[0] == 'b') && k[1] == '.')
     {
         DriveParams& d = p.drive[k[0] == 'b'];
@@ -321,7 +322,7 @@ static int Test()
     {
         ChainParams p;
         p.oversample       = os;
-        p.squash.ceilingDb = 0.f;
+        p.squash.ceilingDb = 0.f; p.squash.limitDb = 0.f;
         p.squash.clip      = CLIP_HARD;
         std::vector<float> dl, dr;
         p.mix = 0.f;
@@ -369,7 +370,7 @@ static int Test()
             ChainParams p;
             p.drive[0].type    = t;
             p.drive[0].amount  = a;
-            p.squash.ceilingDb = 0.f;
+            p.squash.ceilingDb = 0.f; p.squash.limitDb = 0.f;
             p.squash.clip      = CLIP_HARD;
             Run(p, l, r, ol, orr);
             float db = gainToDb(Rms(ol, 4800));
@@ -397,7 +398,7 @@ static int Test()
             ChainParams        p;
             p.drive[0].type    = t;
             p.drive[0].amount  = amt;
-            p.squash.ceilingDb = 0.f;
+            p.squash.ceilingDb = 0.f; p.squash.limitDb = 0.f;
             p.squash.clip      = CLIP_HARD;
             p.drive[0].shape   = 0.f;
             Run(p, l, r, a0l, a0r);
@@ -462,7 +463,7 @@ static int Test()
                         p.hpfRes = res;
                         p.hpfDrive = drv;
                         p.hpf24  = s24;
-                        p.squash.ceilingDb = 0.f;
+                        p.squash.ceilingDb = 0.f; p.squash.limitDb = 0.f;
                         p.squash.clip      = CLIP_HARD;
                         p.squash.outDb     = -24.f; // look at the level before the converter clamp
                         Run(p, l, r, ol, orr);
@@ -483,7 +484,7 @@ static int Test()
     printf("\nMOTION / RESO: RMS change vs off, peak (pre-squash), effect (difference vs off)\n");
     {
         auto runFx = [&](ChainParams p, float& rmsDb, float& peak, float& effDb) {
-            p.squash.ceilingDb = 0.f;
+            p.squash.ceilingDb = 0.f; p.squash.limitDb = 0.f;
             p.squash.clip      = CLIP_HARD;
             p.squash.outDb     = -24.f;
             std::vector<float> ref_l, ref_r;
@@ -551,7 +552,7 @@ static int Test()
             ChainParams p;
             p.reso.type        = t;
             p.reso.amount      = 0.9f;
-            p.squash.ceilingDb = 0.f;
+            p.squash.ceilingDb = 0.f; p.squash.limitDb = 0.f;
             p.squash.clip      = CLIP_HARD;
             p.squash.outDb     = -24.f;
             // play at 0.9, then freeze for the silent half
@@ -583,7 +584,7 @@ static int Test()
         p.hpfCut = 0.5f; p.hpfRes = 0.9f; p.lpfCut = 0.4f;
         p.drive[0].type = DRIVE_FUZZ; p.drive[0].amount = 0.9f;
         p.motion.amount = 0.8f; p.reso.amount = 0.8f; p.reso.type = RESO_KARPLUS;
-        p.squash.ceilingDb = 0.f; p.squash.clip = CLIP_HARD;
+        p.squash.ceilingDb = 0.f; p.squash.limitDb = 0.f; p.squash.clip = CLIP_HARD;
         p.bypass = true;
         Run(p, l, r, ol, orr);
         std::vector<float> dl(l.size(), 0.f); // the input, delayed by the chain latency and clamped like the DAC
@@ -642,7 +643,7 @@ static int Test()
                        std::vector<float>& oa, std::vector<float>& ob) {
             ChainParams p;
             p.hpfCut = 0.35f; p.hpfRes = 0.7f; p.hpfFm = fm; p.hpfFmSrc = src; p.hpfSpread = spr;
-            p.squash.ceilingDb = 0.f; p.squash.clip = CLIP_HARD; p.squash.outDb = -24.f;
+            p.squash.ceilingDb = 0.f; p.squash.limitDb = 0.f; p.squash.clip = CLIP_HARD; p.squash.outDb = -24.f;
             Run(p, a, b, oa, ob);
         };
         bool bad = false;
@@ -715,7 +716,7 @@ static int Test()
             {
                 ChainParams p;
                 p.hpfCut = 0.4f; p.hpfRes = 0.75f; p.hpfSprFm = amt; p.hpfSprSrc = src;
-                p.squash.ceilingDb = 0.f; p.squash.clip = CLIP_HARD; p.squash.outDb = -24.f;
+                p.squash.ceilingDb = 0.f; p.squash.limitDb = 0.f; p.squash.clip = CLIP_HARD; p.squash.outDb = -24.f;
                 Run(p, m, m, ol, orr);
                 double d = 0, sg = 0;
                 for(size_t i = 4800; i < ol.size(); i++)
@@ -846,7 +847,7 @@ static int Test()
             p.motion.rate      = rate;
             p.motion.chaos     = chaos;
             p.motion.crush     = crush;
-            p.squash.ceilingDb = 0.f;
+            p.squash.ceilingDb = 0.f; p.squash.limitDb = 0.f;
             p.squash.clip      = CLIP_HARD;
             p.squash.outDb     = -24.f;
             return p;
@@ -1252,6 +1253,73 @@ static int Test()
                 bool ok = worst <= 12;
                 printf("Drive A TANH OUTPUT +%2.0f dB, Drive B %-5s OUTPUT +24 dB: longest silence after release %3d ms %s\n",
                        trim, kDriveTypeNames[ty], worst, ok ? "ok" : "FAIL");
+                fails += !ok;
+            }
+    }
+
+    // 23. The output never passes the safe level (kSafeOutDb), whatever is thrown at SQUASH. Hotter than that,
+    //     SMASH with SHIFT up could tip one channel of the analog stage after the converter into a flipped,
+    //     distorted state that held until it saw silence (the stereo image "caught"; on hardware: -1 dB hangs,
+    //     -2 dB rarely, -3 dB never). Worst case here: SMASH held, SHIFT up, CEILING and OUT asked for more
+    //     than is allowed. The last line shows the old behaviour, to prove the check can fail.
+    {
+        printf("\nSafe output level (%.0f dBFS):\n", kSafeOutDb);
+        static Chain       A;
+        std::vector<float> sl, sr;
+        MakeLoop(sl, sr, 4.f);
+        const float safe = dbToGain(kSafeOutDb);
+        for(int mode = 0; mode < 3; mode++) // 0 = defaults, 1 = CEILING 0 and OUT +6 asked for, 2 = the old limits
+            for(int clip = 0; clip < CLIP_NUM_TYPES; clip++)
+            {
+                if(mode == 2 && clip != CLIP_TANH)
+                    continue;
+                A = Chain();
+                A.Init();
+                ChainParams p;
+                p.drive[0].type     = DRIVE_TANH;
+                p.drive[1].type     = DRIVE_ULAW;
+                p.drive[0].trimDb   = 24.f;
+                p.drive[1].trimDb   = 18.f;
+                p.drive[0].bias     = 0.83f;
+                p.squash.amount     = 0.73f;
+                p.squash.clip       = clip;
+                p.motion.type       = MOTION_SHIFT;
+                p.motion.feedback   = 0.56f;
+                p.motion.spread     = 0.5f;
+                p.motion.chaos      = 0.71f;
+                if(mode == 1)
+                {
+                    p.squash.ceilingDb = 0.f;
+                    p.squash.outDb     = 6.f;
+                }
+                if(mode == 2)
+                {
+                    p.squash.ceilingDb = -1.f;
+                    p.squash.limitDb   = 0.f;
+                }
+                ChainMeters m;
+                float       al[48], ar[48], pk = 0.f;
+                for(size_t i = 0; i + 48 <= sl.size(); i += 48)
+                {
+                    float       t = i / 48000.f;
+                    ChainParams q = p;
+                    q.motion.amount = (t > 0.5f && t < 3.f) ? 0.5f : 0.f;
+                    if(t > 1.f && t < 3.f) // SMASH held
+                    {
+                        q.smash           = true;
+                        q.drive[0].boostDb = 18.f;
+                        q.drive[0].amount  = fmaxf(q.drive[0].amount, 0.35f);
+                        q.drive[1].amount  = 1.f;
+                        q.squash.amount    = 1.f;
+                    }
+                    A.Process(q, &sl[i], &sr[i], al, ar, 48, m);
+                    for(int j = 0; j < 48; j++)
+                        pk = fmaxf(pk, fmaxf(fabsf(al[j]), fabsf(ar[j])));
+                }
+                bool ok = mode == 2 ? pk > safe : pk <= safe;
+                printf("%-28s clip %-4s: peak %5.2f dBFS %s\n",
+                       mode == 0 ? "defaults, SMASH + SHIFT" : mode == 1 ? "CEILING 0, OUT +6 asked for" : "old limits (must exceed)",
+                       kClipTypeNames[clip], gainToDb(pk), ok ? "ok" : "FAIL");
                 fails += !ok;
             }
     }
