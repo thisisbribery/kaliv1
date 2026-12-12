@@ -24,7 +24,7 @@ DaisyPatchSM hw;
 Oled         oled;
 Encoder      encL, encR; // left = D6/D7 click D5, right = D2/D3 click D4
 Dac7554      dac;
-TimerHandle  pwmTim;
+TimerHandle  pwmTim, ctlTim;
 CpuLoadMeter cpu;
 ks::Chain    chain;
 ks::OutSources outs;
@@ -53,6 +53,7 @@ struct Settings
     int hpfFm = 0, hpfFmSrc = ks::HPF_FM_SELF, hpfSpread = 0;
     int hpfSprFm = 0, hpfSprSrc = ks::HPF_SPR_MONO; // added in test4
     int motCrush = 0;                               // added in test7 (MOTION HAVOC)
+    int audioBlock = 0; // added in test12: index into kAudioBlocks (0 = 4 samples, no whine)
 };
 Settings S;
 
@@ -61,6 +62,11 @@ struct Actions
 {
     int update = 0, load = 0, save = 0, init = 0;
 } A;
+// SYSTEM -> BLOCK: audio block size. The CPU's power draw pulses once per block and leaks into the outputs
+// as a tone at the block rate (48 samples = a 1 kHz whine). 4 samples puts it at 12 kHz, out of the way;
+// 16 and 48 leave more CPU for very heavy patches, with the whine back at 3 kHz / 1 kHz.
+static const int         kAudioBlocks[3]     = {4, 16, 48};
+static const char* const kAudioBlockNames[3] = {"4 QUIET", "16", "48 MAX CPU"};
 
 enum ButtonAction
 {
@@ -192,7 +198,8 @@ ParamDef pButtons[] = {P("FREEZE DO", frzDo, 0, ACT_NUM - 1, ACT_SMASH, kActName
                        P("SYNC", syncMode, 0, 1, 1, kModeNames, "")};
 ParamDef pPresets[] = {PF("SLOT", presetSlot, 0, 7, 0, FmtSlot), PA("LOAD", load), PA("SAVE", save)};
 ParamDef pSys[]  = {P("OVERSAMPLE", oversample, 0, 1, 1, kOsNames, ""), P("KNOB POP", knobPop, 0, 1, 1, kOnOff, ""),
-                    PA("UPDATE", update), PA("INIT ALL", init)};
+                    P("BLOCK", audioBlock, 0, 2, 0, kAudioBlockNames, ""), PA("UPDATE", update),
+                    PA("INIT ALL", init)};
 ParamDef pMotion[] = {P("TYPE", motType, 0, ks::MOTION_NUM_TYPES - 1, ks::MOTION_FLANGER, ks::kMotionTypeNames, ""),
                       PF("RATE", motRate, 0, 100, 30, FmtMotRate), P("FEEDBACK", motFb, -100, 100, 0, nullptr, ""),
                       P("SPREAD", motSpread, 0, 180, 90, nullptr, "deg"), P("CHAOS", motChaos, 0, 100, 50, nullptr, "%"),
@@ -254,7 +261,21 @@ const BlockDef kBlocks[B_COUNT] = {{"HOME", nullptr, 0},
                                    {"OUT SETUP", pOuts, 8},
                                    {"BUTTONS", pButtons, 4},
                                    {"PRESETS", pPresets, 3},
-                                   {"SYSTEM", pSys, 4}};
+                                   {"SYSTEM", pSys, 5}};
+
+// ---------------------------------------------------------------- audio code into ITCM (see kali_sram.lds)
+// Runs from .preinit_array: before every constructor, so nothing in ITCM is called before it's there.
+extern "C" uint32_t _sitcm_vma, _eitcm_vma, _sitcm_lma;
+static void CopyItcm()
+{
+    volatile uint32_t* d = &_sitcm_vma;
+    const uint32_t*    s = &_sitcm_lma;
+    while(d < &_eitcm_vma)
+        *d++ = *s++;
+    __DSB();
+    __ISB();
+}
+__attribute__((section(".preinit_array"), used)) static void (*const kItcmInit)(void) = CopyItcm;
 
 // ---------------------------------------------------------------- shared between audio and UI
 volatile int   evTurnL = 0, evTurnR = 0, evClickL = 0, evClickR = 0, evHoldL = 0, evHoldR = 0;
@@ -389,16 +410,26 @@ static void DgPrint(uint32_t now)
 }
 #endif
 
-// ---------------------------------------------------------------- audio
+// ---------------------------------------------------------------- knobs
 static float Knob(int i, int basePct)
 {
     float v = hw.GetAdcValue(pin::kKnob[i]) + basePct * 0.01f;
     return ks::clampf(v, 0.f, 1.f);
 }
 
-static void AudioCallback(AudioHandle::InputBuffer in, AudioHandle::OutputBuffer out, size_t size)
+// ---------------------------------------------------------------- controls at 1 kHz (TIM3, lowest priority)
+// Knobs, encoders, buttons and gates, and the CV and clock outs run here, not in the audio interrupt. Audio
+// (top priority) cuts in whenever it needs to, so a short audio block never has to carry this work. New
+// settings reach the audio through two ChainParams slots: this fills the spare one, then flips them.
+ks::ChainParams   pBuf[2];
+volatile int      pIdx = 0;
+volatile uint32_t pSeq = 0;
+float             accBuf[2][2][48]; // the input, 48 samples at a time, for the CV-out envelope followers
+volatile int      accReady = -1;
+volatile float    lfoNow   = 0.f;
+
+static void ControlTick(void*)
 {
-    cpu.OnBlockStart();
     hw.ProcessAllControls();
     eventsL.Run(encL, evTurnL, evClickL, evHoldL);
     eventsR.Run(encR, evTurnR, evClickR, evHoldR);
@@ -420,7 +451,8 @@ static void AudioCallback(AudioHandle::InputBuffer in, AudioHandle::OutputBuffer
     knob[6] = 0.8f; miniL = 0.8f; S.motType = KS_PROF_MOT; S.resType = KS_PROF_RES;
 #endif
 
-    ks::ChainParams p;
+    ks::ChainParams& p = pBuf[pIdx ^ 1];
+    p            = ks::ChainParams();
     p.hpfCut     = knob[0];
     p.hpfRes     = S.hpfRes * 0.01f;
     p.hpfDrive   = S.hpfDrive * 0.01f;
@@ -500,11 +532,8 @@ static void AudioCallback(AudioHandle::InputBuffer in, AudioHandle::OutputBuffer
         p.hpfCut = fmaxf(p.hpfCut, 0.38f); // ~250 Hz
     p.bypass = acts & (1 << ACT_BYPASS);
     p.mute   = acts & (1 << ACT_MUTE);
-
-    ks::ChainMeters m;
-    chain.Process(p, in[0], in[1], out[0], out[1], (int)size, m);
-    bite = m.bite;
-    grDb = m.grDb;
+    pIdx = pIdx ^ 1; // the audio picks these up at its next block
+    pSeq = pSeq + 1;
 #ifdef KS_DEBUG
     // every 100 ms hand the main loop a snapshot to print
     dgK6Min = fminf(dgK6Min, knob[6]);
@@ -518,7 +547,7 @@ static void AudioCallback(AudioHandle::InputBuffer in, AudioHandle::OutputBuffer
         dgSnapK6Max  = dgK6Max;
         dgSnapSmash  = dgSmash;
         dgSnapGate   = dgGate;
-        dgSnapGr     = m.grDb;
+        dgSnapGr     = grDb;
         for(int k = 0; k < 6; k++)
             chain.dbg.ll[k] = chain.dbg.rr[k] = chain.dbg.lr[k] = 0.f;
         dgBlocks = dgSmash = dgGate = 0;
@@ -530,33 +559,72 @@ static void AudioCallback(AudioHandle::InputBuffer in, AudioHandle::OutputBuffer
 
     // CV outs: LFO 1-4 on the DAC7554, 5-6 on the Patch SM's own DAC. -1..1 = -5..+5 V; only changed
     // values go out over SPI.
-    ks::OutParams op;
-    op.envRel  = S.envRel;
-    op.range   = S.envRange;
-    op.sens    = S.trigSens;
-    op.lfoRate = S.lfoRate * 0.01f;
-    outs.Configure(op);
-    outs.ProcessBlock(in[0], in[1], (int)size, m.bite, m.grDb, m.lfo);
-    // Kali's output stages invert (DAC code up = jack voltage down), so the volts are flipped here.
-    static uint16_t lastCode[4] = {0xffff, 0xffff, 0xffff, 0xffff};
-    for(int o = 0; o < 6; o++)
+    const int k = accReady;
+    if(k >= 0)
     {
-        float v = ks::clampf(outs.Value(S.outSrc[o]), -1.f, 1.f);
-        float V = ks::OutVolts(S.outSrc[o], v, S.outPol[o], S.outOfs[o] * 0.1f); // at the jack, -5..+5
-        outV[o] = V;
-        if(o < 4)
+        accReady = -1;
+        ks::OutParams op;
+        op.envRel  = S.envRel;
+        op.range   = S.envRange;
+        op.sens    = S.trigSens;
+        op.lfoRate = S.lfoRate * 0.01f;
+        outs.Configure(op);
+        outs.ProcessBlock(accBuf[k][0], accBuf[k][1], 48, bite, grDb, lfoNow);
+        // Kali's output stages invert (DAC code up = jack voltage down), so the volts are flipped here.
+        static uint16_t lastCode[4] = {0xffff, 0xffff, 0xffff, 0xffff};
+        for(int o = 0; o < 6; o++)
         {
-            uint16_t code = (uint16_t)ks::clampf(2048.f - V * 409.4f + 0.5f, 0.f, 4095.f);
-            if(code != lastCode[o])
+            float v = ks::clampf(outs.Value(S.outSrc[o]), -1.f, 1.f);
+            float V = ks::OutVolts(S.outSrc[o], v, S.outPol[o], S.outOfs[o] * 0.1f); // at the jack, -5..+5
+            outV[o] = V;
+            if(o < 4)
             {
-                lastCode[o] = code;
-                dac.Write(o, code);
+                uint16_t code = (uint16_t)ks::clampf(2048.f - V * 409.4f + 0.5f, 0.f, 4095.f);
+                if(code != lastCode[o])
+                {
+                    lastCode[o] = code;
+                    dac.Write(o, code);
+                }
             }
+            else
+                hw.WriteCvOut(o == 4 ? patch_sm::CV_OUT_1 : patch_sm::CV_OUT_2, 2.5f - 0.5f * V);
         }
-        else
-            hw.WriteCvOut(o == 4 ? patch_sm::CV_OUT_1 : patch_sm::CV_OUT_2, 2.5f - 0.5f * V);
     }
-    // clock outs: LED level meters (input by default: shows every hit), or gates
+    // clock outs: LED level meters (the envelope is followed in the audio), or gates
+    for(int c = 0; c < 2; c++)
+        meterDuty[c] = S.clkSrc[c] == ks::GATE_METER ? EnvToDuty(env[c]) : (outs.Gate(S.clkSrc[c]) ? 32 : 0);
+}
+
+// ---------------------------------------------------------------- audio
+static void AudioCallback(AudioHandle::InputBuffer in, AudioHandle::OutputBuffer out, size_t size)
+{
+    cpu.OnBlockStart();
+    // the newest settings from ControlTick (which can't run while this does, so the slot can't change)
+    static uint32_t        seen  = 0xffffffff;
+    const bool             fresh = pSeq != seen;
+    seen                         = pSeq;
+    const ks::ChainParams& p     = pBuf[pIdx];
+
+    static ks::ChainMeters m;
+    chain.Process(p, in[0], in[1], out[0], out[1], (int)size, m, fresh, size < 48);
+    bite   = m.bite;
+    grDb   = m.grDb;
+    lfoNow = m.lfo;
+
+    // the input for the CV-out followers, handed over 48 samples at a time
+    static int accW = 0, accN = 0;
+    for(size_t i = 0; i < size; i++)
+    {
+        accBuf[accW][0][accN] = in[0][i];
+        accBuf[accW][1][accN] = in[1][i];
+        if(++accN == 48)
+        {
+            accN     = 0;
+            accReady = accW;
+            accW ^= 1;
+        }
+    }
+    // clock-out LED meters: the envelope, per sample
     static const float kRel[3] = {0.99861f, 0.99948f, 0.99983f}; // 15 / 40 / 120 ms
     const float        rel     = kRel[S.meterSpeed % 3];
     const float*       src[2]  = {S.meterSrc ? out[0] : in[0], S.meterSrc ? out[1] : in[1]};
@@ -566,8 +634,6 @@ static void AudioCallback(AudioHandle::InputBuffer in, AudioHandle::OutputBuffer
             float a = fabsf(src[c][i]);
             env[c]  = a > env[c] ? env[c] + (a - env[c]) * 0.0671f : env[c] * rel;
         }
-    for(int c = 0; c < 2; c++)
-        meterDuty[c] = S.clkSrc[c] == ks::GATE_METER ? EnvToDuty(env[c]) : (outs.Gate(S.clkSrc[c]) ? 32 : 0);
     cpu.OnBlockEnd();
 }
 
@@ -899,14 +965,22 @@ static void DrawBlock(int b, char* s)
     }
 }
 
+// audio block size from SYSTEM -> BLOCK (audio stopped). Knobs are still read at 1 kHz by ControlTick.
+static void SetBlock()
+{
+    hw.SetAudioBlockSize(kAudioBlocks[S.audioBlock]);
+    for(int i = 0; i < patch_sm::ADC_LAST; i++)
+        hw.controls[i].SetSampleRate(1000.f); // SetAudioBlockSize set them to the block rate
+    cpu.Init(hw.AudioSampleRate(), hw.AudioBlockSize());
+}
+
 int main(void)
 {
     hw.Init();
-    hw.SetAudioBlockSize(48);
     hw.SetAudioSampleRate(SaiHandle::Config::SampleRate::SAI_48KHZ);
-    cpu.Init(hw.AudioSampleRate(), hw.AudioBlockSize());
     chain.Init(); // after hw.Init: the delay memory is in SDRAM
     LoadBank();   // the settings from last time
+    SetBlock();   // SYSTEM -> BLOCK from those settings
 
     Oled::Config oc;
     oled.Init(oc);
@@ -922,6 +996,17 @@ int main(void)
     pwmTim.SetPeriod(pwmTim.GetFreq() / 32000 - 1);
     pwmTim.SetCallback(PwmTick);
     pwmTim.Start();
+
+    // knobs, buttons, gates and CV outs at 1 kHz (TIM3 is 16-bit: prescale first)
+    TimerHandle::Config cc;
+    cc.periph     = TimerHandle::Config::Peripheral::TIM_3;
+    cc.dir        = TimerHandle::Config::CounterDir::UP;
+    cc.enable_irq = true;
+    ctlTim.Init(cc);
+    ctlTim.SetPrescaler(99);
+    ctlTim.SetPeriod(ctlTim.GetFreq() / 1000 - 1);
+    ctlTim.SetCallback(ControlTick);
+    ctlTim.Start();
 
     // LFO outs rest at 0 V (LEDs dark) until they get sources in a later phase
     for(int ch = 0; ch < 4; ch++)
@@ -948,6 +1033,13 @@ int main(void)
         DgPrint(now);
 #endif
 
+        // SYSTEM -> BLOCK changed (or a preset/INIT brought another one): restart the audio at the new size
+        if(kAudioBlocks[S.audioBlock] != (int)hw.AudioBlockSize())
+        {
+            hw.StopAudio();
+            SetBlock();
+            hw.StartAudio(AudioCallback);
+        }
         static uint32_t tCpu = 0;
         if(now - tCpu >= 500)
         {
@@ -970,8 +1062,10 @@ int main(void)
             int slot = S.presetSlot;
             if((bank.used >> slot) & 1)
             {
-                S            = bank.slot[slot];
-                S.presetSlot = slot;
+                const int blk = S.audioBlock; // a system setting, not part of the sound
+                S             = bank.slot[slot];
+                S.presetSlot  = slot;
+                S.audioBlock  = blk;
                 ClampAll();
                 snprintf(s, 22, "LOADED SLOT %d", slot + 1);
             }

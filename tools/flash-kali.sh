@@ -75,11 +75,11 @@ if [ "$FIRST" = 1 ]; then
     fi
 else
     echo "Waiting for the Daisy bootloader (SYSTEM -> UPDATE -> GO on the Kali, or press RESET)..."
-    if ! wait_for "0x90040000" 120; then
+    if ! wait_for "0x90040000" 600; then
         if dfu-util -l 2>/dev/null | grep -q "Internal Flash"; then
             echo "The Kali is in factory ROM mode (BOOT held during RESET). Use --first, or press RESET alone." >&2
         else
-            echo "No Daisy bootloader after 2 minutes." >&2
+            echo "No Daisy bootloader after 10 minutes." >&2
         fi
         exit 1
     fi
@@ -97,8 +97,8 @@ for try in 1 2 3; do
         exit 1
     fi
     echo "     That write dropped out. Press RESET on the Kali again..."
-    if ! wait_for "0x90040000" 120; then
-        echo "No Daisy bootloader after 2 minutes. Run this again and press RESET." >&2
+    if ! wait_for "0x90040000" 600; then
+        echo "No Daisy bootloader after 10 minutes. Run this again and press RESET." >&2
         exit 1
     fi
 done

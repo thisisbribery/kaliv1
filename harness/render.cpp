@@ -16,6 +16,7 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include <functional>
 
 using namespace ks;
 
@@ -269,10 +270,15 @@ static void Run(const ChainParams& p, const std::vector<float>& l, const std::ve
     orr.resize(r.size());
     ChainMeters m;
     int         clips = 0;
-    for(size_t i = 0; i < l.size(); i += 48)
+    static const int blk = getenv("KS_BLOCK") ? atoi(getenv("KS_BLOCK")) : 48; // the firmware's NZ BLOCK test
+    int acc = 48; // as the firmware: reconfigure once per 48 samples, process in blocks of blk
+    for(size_t i = 0; i < l.size(); i += blk)
     {
-        int n = (int)std::min<size_t>(48, l.size() - i);
-        chain.Process(p, &l[i], &r[i], &ol[i], &orr[i], n, m);
+        int  n   = (int)std::min<size_t>(blk, l.size() - i);
+        bool cfg = (acc += n) >= 48;
+        if(cfg)
+            acc -= 48;
+        chain.Process(p, &l[i], &r[i], &ol[i], &orr[i], n, m, cfg, blk < 48);
     }
     if(clipBlocks)
         *clipBlocks = clips;
@@ -1322,6 +1328,112 @@ static int Test()
                        kClipTypeNames[clip], gainToDb(pk), ok ? "ok" : "FAIL");
                 fails += !ok;
             }
+    }
+
+    // 24. The firmware runs the audio in 4-sample blocks (the CPU's power draw pulses at the block rate and
+    //     leaked into the outputs as a 1 kHz whine at 48), with new settings once per 48 samples and the six
+    //     reconfigurations spread one per block. That must sound like the 48-sample chain. Steady settings:
+    //     bit-exact after start-up, every type but SHIFT (which works out its SPREAD angle and homing once per
+    //     block, so at 4 those just update more often, about 65 dB down). Knobs moving, SMASH on a rhythm,
+    //     SHIFT on: the level of every 50 ms stays within 0.5 dB.
+    {
+        printf("\nSmall audio blocks (4 vs 48 samples):\n");
+        // one chain at a time: MOTION and RESO share one global delay memory, as on the module
+        static Chain       A;
+        std::vector<float> sl, sr;
+        MakeLoop(sl, sr, 3.f);
+        auto render = [&](const std::function<ChainParams(float)>& params, int blk, std::vector<float>& ol,
+                          std::vector<float>& orr)
+        {
+            A = Chain();
+            A.Init();
+            ol.assign(sl.size(), 0.f);
+            orr.assign(sl.size(), 0.f);
+            ChainMeters m;
+            ChainParams q;
+            for(size_t i = 0; i + blk <= sl.size(); i += blk)
+            {
+                bool tick = i % 48 == 0; // new settings once per 48 samples, as the firmware's ControlTick
+                if(tick)
+                    q = params(i / 48000.f);
+                A.Process(q, &sl[i], &sr[i], &ol[i], &orr[i], blk, m, tick, blk < 48);
+            }
+        };
+        auto base = [](ChainParams& q)
+        {
+            q.drive[0].type   = DRIVE_TANH;
+            q.drive[0].amount = 0.7f;
+            q.drive[1].amount = 0.5f;
+            q.drive[1].trimDb = 18.f;
+            q.squash.amount   = 0.73f;
+            q.reso.amount     = 0.3f;
+            q.hpfCut          = 0.2f;
+            q.lpfCut          = 0.7f;
+        };
+        // steady: each crusher and each MOTION type but SHIFT, against its own 48-sample render
+        const int drv[3] = {DRIVE_ULAW, DRIVE_VINTAGE, DRIVE_JITTER};
+        float     worst  = 0.f;
+        for(int d = 0; d < 3; d++)
+            for(int mt = 0; mt < MOTION_NUM_TYPES; mt++)
+            {
+                if(mt == MOTION_SHIFT)
+                    continue;
+                auto params = [&](float)
+                {
+                    ChainParams q;
+                    base(q);
+                    q.drive[1].type = drv[d];
+                    q.motion.type   = mt;
+                    q.motion.amount = 0.5f;
+                    q.reso.type     = mt % RESO_NUM_TYPES;
+                    return q;
+                };
+                std::vector<float> al, ar, bl, br;
+                render(params, 48, al, ar);
+                render(params, 4, bl, br);
+                for(size_t i = 48000; i < sl.size(); i++)
+                    worst = fmaxf(worst, fmaxf(fabsf(al[i] - bl[i]), fabsf(ar[i] - br[i])));
+            }
+        bool ok = worst == 0.f;
+        printf("steady, every crusher/MOTION/RESO type but SHIFT: largest difference %.1f dBFS %s\n",
+               gainToDb(worst + 1e-12f), ok ? "ok" : "FAIL");
+        fails += !ok;
+        // moving
+        auto moving = [&](float t)
+        {
+            ChainParams q;
+            base(q);
+            q.drive[1].type   = DRIVE_ULAW;
+            q.motion.type     = MOTION_SHIFT;
+            q.drive[0].amount = 0.5f + 0.4f * sinf(t * 3.f); // knobs turning
+            q.lpfCut          = 0.6f + 0.3f * sinf(t * 2.f);
+            q.motion.amount   = 0.3f + 0.3f * sinf(t * 1.3f);
+            q.smash           = fmodf(t, 0.5f) < 0.2f; // SMASH on a rhythm
+            if(q.smash)
+            {
+                q.drive[0].boostDb = 18.f;
+                q.drive[1].amount  = 1.f;
+                q.squash.amount    = 1.f;
+            }
+            return q;
+        };
+        std::vector<float> al, ar, bl, br;
+        render(moving, 48, al, ar);
+        render(moving, 4, bl, br);
+        float wd = 0.f;
+        for(size_t w = 48000; w + 2400 <= sl.size(); w += 2400)
+        {
+            double ea = 0, eb = 0;
+            for(size_t i = w; i < w + 2400; i++)
+            {
+                ea += (double)al[i] * al[i] + (double)ar[i] * ar[i];
+                eb += (double)bl[i] * bl[i] + (double)br[i] * br[i];
+            }
+            wd = fmaxf(wd, fabsf(10.f * log10f((float)((ea + 1e-12) / (eb + 1e-12)))));
+        }
+        ok = wd < 0.5f;
+        printf("knobs moving, SMASH rhythm, SHIFT on: largest 50 ms level difference %.2f dB %s\n", wd, ok ? "ok" : "FAIL");
+        fails += !ok;
     }
 
     printf("\n%s (%d failures)\n", fails ? "FAILED" : "all tests pass", fails);

@@ -120,9 +120,12 @@ class Chain
     }
 
     void Process(const ChainParams& p, const float* inL, const float* inR, float* outL, float* outR,
-                 int n, ChainMeters& m)
+                 int n, ChainMeters& m, bool configure = true, bool spread = false)
     {
-        // per-block configuration
+        // Configuration. The firmware runs the audio in small blocks (a few samples) so the CPU's power
+        // draw pulses above hearing. New settings arrive once a millisecond (configure = true); everything
+        // below glides per sample towards them anyway. With spread, the six parts are reconfigured one per
+        // block instead of all in one, so no single short block has to carry all of it.
         const int os = p.oversample ? 4 : 1;
         // SMASH letting go. While it's held the drives can sit on a large offset (a crusher after a stage with
         // its OUTPUT up passes many times full scale), which the DC blocker takes out. On release that offset
@@ -137,39 +140,62 @@ class Chain
         const bool fast = relFast_ > 0;
         relFast_        = relFast_ > n ? relFast_ - n : 0;
         const float dcTarget = fast ? DcBlock::kFast : DcBlock::kSlow;
-        for(int s = 0; s < 2; s++)
-            drv_[s].Configure(p.drive[s], os, fast);
-        squash_.Configure(p.squash);
+        if(configure)
+            pending_ = kCfgAll;
+        if(fast != fastWas_)
+            pending_ |= kCfgDrvA | kCfgDrvB;
+        fastWas_       = fast;
+        // the lowest pending part, or all of them; the very first configuration is always done in full, so
+        // every part starts on the same sample whatever the block size (MOTION's oscillators and the crush
+        // clocks would otherwise run a few samples out of step for good)
+        const int todo = spread && started_ ? (pending_ & -pending_) : pending_;
+        started_       = true;
+        pending_ &= ~todo;
+        if(todo & kCfgDrvA)
+            drv_[0].Configure(p.drive[0], os, fast);
+        if(todo & kCfgDrvB)
+            drv_[1].Configure(p.drive[1], os, fast);
+        if(todo & kCfgSquash)
+            squash_.Configure(p.squash);
         squash_.SetSmash(p.smash);
-        motion_.Configure(p.motion);
-        reso_.Configure(p.reso);
+        if(todo & kCfgMotion)
+            motion_.Configure(p.motion);
+        if(todo & kCfgReso)
+            reso_.Configure(p.reso);
+        if(todo & kCfgChain)
+        {
+        Cfg& c = cfg_;
         const bool  hpfOff = p.hpfCut < 0.01f;
-        const float hpfW   = CutoffToW(hpfOff ? 10.f : HpfHz(p.hpfCut));
-        const float fmOct  = 6.f * p.hpfFm * p.hpfFm; // octaves per unit of audio
-        const float sprOct = 2.f * clampf(p.hpfSpread, -1.f, 1.f);
-        const float sprFm  = 4.f * p.hpfSprFm * p.hpfSprFm; // octaves per unit of audio, each way
+        c.hpfW   = CutoffToW(hpfOff ? 10.f : HpfHz(p.hpfCut));
+        c.fmOct  = 6.f * p.hpfFm * p.hpfFm; // octaves per unit of audio
+        c.sprOct = 2.f * clampf(p.hpfSpread, -1.f, 1.f);
+        c.sprFm  = 4.f * p.hpfSprFm * p.hpfSprFm; // octaves per unit of audio, each way
         // resonance fades in over the bottom 3% of the knob (it used to snap on at 1% and click); the filter
         // also glides it per sample, so RES turns and button jumps don't step either
-        const float hpfR   = Ms20Feedback(p.hpfRes) * clampf(p.hpfCut / 0.03f, 0.f, 1.f);
-        const float hpfDrv = dbToGain(24.f * clampf(p.hpfDrive, 0.f, 1.f));
+        c.hpfR   = Ms20Feedback(p.hpfRes) * clampf(p.hpfCut / 0.03f, 0.f, 1.f);
+        c.hpfDrv = dbToGain(24.f * clampf(p.hpfDrive, 0.f, 1.f));
         // the output soft clip comes in with DRIVE, and with audio FM (swept resonance throws big peaks)
-        const float hpfSat = clampf(fmaxf(p.hpfDrive, fmaxf(p.hpfFm, p.hpfSprFm)) * 4.f, 0.f, 1.f);
+        c.hpfSat = clampf(fmaxf(p.hpfDrive, fmaxf(p.hpfFm, p.hpfSprFm)) * 4.f, 0.f, 1.f);
         const bool  lpfOff = p.lpfCut > 0.99f;
-        const float lpfG   = CutoffToG(lpfOff ? 22000.f : LpfHz(p.lpfCut));
-        const float lres   = lpfOff ? 0.f : p.lpfRes;
-        const float closeTarget = HpfClose(p.hpfCut) * LpfClose(p.lpfCut);
-        const float inTrim = dbToGain(p.inTrimDb);
-        float       dryG, wetG;
+        c.lpfG   = CutoffToG(lpfOff ? 22000.f : LpfHz(p.lpfCut));
+        c.lres   = lpfOff ? 0.f : p.lpfRes;
+        c.closeTarget = HpfClose(p.hpfCut) * LpfClose(p.lpfCut);
+        c.inTrim = dbToGain(p.inTrimDb);
         if(p.mixEqPow)
         {
-            dryG = cosf(p.mix * 0.5f * kPi);
-            wetG = sinf(p.mix * 0.5f * kPi);
+            c.dryG = cosf(p.mix * 0.5f * kPi);
+            c.wetG = sinf(p.mix * 0.5f * kPi);
         }
         else
         {
-            dryG = 1.f - p.mix;
-            wetG = p.mix;
+            c.dryG = 1.f - p.mix;
+            c.wetG = p.mix;
         }
+        }
+        const Cfg&  c      = cfg_;
+        const float hpfW = c.hpfW, fmOct = c.fmOct, sprOct = c.sprOct, sprFm = c.sprFm, hpfR = c.hpfR,
+                    hpfDrv = c.hpfDrv, hpfSat = c.hpfSat, lpfG = c.lpfG, lres = c.lres,
+                    closeTarget = c.closeTarget, inTrim = c.inTrim, dryG = c.dryG, wetG = c.wetG;
 
         float hl[kMaxBlock], hr[kMaxBlock], dl[kMaxBlock], dr[kMaxBlock], rl[kMaxBlock], rr[kMaxBlock];
         float ul[4 * kMaxBlock], ur[4 * kMaxBlock];
@@ -292,7 +318,7 @@ class Chain
             outR[i] = orr * mute_;
         }
         float b = fmaxf(drv_[0].TakeBite(), drv_[1].TakeBite());
-        bite_ += (b - bite_) * 0.2f;
+        bite_ += (b - bite_) * 0.2f * (float)n * (1.f / 48.f); // same speed whatever the block size
         m.bite = bite_;
         m.grDb = squash_.GainReductionDb();
         m.lfo  = motion_.Lfo();
@@ -336,7 +362,18 @@ class Chain
     DcBlock       dc_[2], dcDry_[2];
     float         dcR_ = DcBlock::kSlow, dcDryR_ = DcBlock::kSlow;
     int           relFast_  = 0;
-    bool          smashWas_ = false;
+    bool          smashWas_ = false, fastWas_ = false;
+    enum
+    {
+        kCfgDrvA = 1, kCfgDrvB = 2, kCfgSquash = 4, kCfgMotion = 8, kCfgReso = 16, kCfgChain = 32, kCfgAll = 63
+    };
+    int  pending_ = kCfgAll;
+    bool started_ = false;
+    struct Cfg
+    {
+        float hpfW = 0.f, fmOct = 0.f, sprOct = 0.f, sprFm = 0.f, hpfR = 0.f, hpfDrv = 1.f, hpfSat = 0.f;
+        float lpfG = 0.f, lres = 0.f, closeTarget = 1.f, inTrim = 1.f, dryG = 0.f, wetG = 1.f;
+    } cfg_;
     Squash        squash_;
     Motion        motion_;
     Reso          reso_;

@@ -21,7 +21,7 @@ Plus: six CV outs that follow the music (envelopes, transients, LFOs, chaos), tw
 
 **Support:** find it useful? [Buy me a coffee on Ko-fi](https://ko-fi.com/thisisbribery).
 
-**Status:** phase 4 test11 (MOTION HAVOC, SHIFT that never sticks, no level dip or blink of silence after SMASH, output held to -4 dBFS so SMASH with SHIFT up can no longer flip one channel). Every block is in and has been played on hardware. Phase 5 (KNOB MAP, polish) is next.
+**Status:** phase 4 test12 (MOTION HAVOC, SHIFT that never sticks, no level dip or blink of silence after SMASH, output held to -4 dBFS so SMASH with SHIFT up can no longer flip one channel, and no more 1 kHz whine). Every block is in and has been played on hardware. Phase 5 (KNOB MAP, polish) is next.
 
 ## Contents
 
@@ -332,10 +332,13 @@ Presets store every page setting (types, page values, CV BASEs, output map, butt
 |---|---|
 | OVERSAMPLE | 4x (default), or OFF for aliasing grit and less CPU |
 | KNOB POP | ON: turning a knob switches to its page |
+| BLOCK | audio block size. **4 QUIET** (default): no whine. 16 and 48 MAX CPU leave more CPU for very heavy patches, but the whine comes back (3 kHz, 1 kHz). Kept when presets load |
 | UPDATE | turn to GO: reboots into the Daisy bootloader and waits for a firmware upload |
 | INIT ALL | turn to GO: every setting back to default |
 
-The live line shows CPU load now and peak.
+The live line shows CPU load now and peak. The peak resets when BLOCK changes; right after power-up it includes the start-up spike.
+
+**About the whine.** The processor's power draw rises while it works on a block of audio and drops while it waits, and that pulse leaks into the outputs as a tone at the block rate. Earlier builds worked in 48-sample blocks, a 1 kHz whine with harmonics; 4-sample blocks put it at 12 kHz. Small blocks are affordable because the audio code runs from the H750's ITCM (zero-wait instruction memory, `firmware/kali_sram.lds`) instead of being pulled through the 16 KB instruction cache every block, knobs, gates and CV outs run on their own 1 kHz timer below the audio, and the six effect reconfigurations are spread one per block.
 
 ## How CV in works
 
@@ -356,7 +359,7 @@ cd firmware
 make LIBDAISY_DIR=/path/to/libDaisy GCC_PATH=/path/to/arm-none-eabi/bin
 ```
 
-The output is `firmware/build/KaliSmash.bin`, a `BOOT_SRAM` app (runs from SRAM, stored in QSPI by the Daisy bootloader). Delay lines live in SDRAM. `hwtest/` is the hardware bring-up firmware used to confirm the pin map (a plain internal-flash app).
+The output is `firmware/build/KaliSmash.bin`, a `BOOT_SRAM` app (runs from SRAM, stored in QSPI by the Daisy bootloader). `firmware/kali_sram.lds` is libDaisy's SRAM linker script plus an `.itcm_text` section: the DSP (`ks::`), the audio callback and libDaisy's audio interrupt path run from ITCM, copied in by `main.cpp` from `.preinit_array` before any constructor runs. Delay lines live in SDRAM. `hwtest/` is the hardware bring-up firmware used to confirm the pin map (a plain internal-flash app).
 
 ## Offline harness
 
@@ -369,14 +372,14 @@ harness/render make-loop loop.wav         # a stereo test loop
 harness/render in.wav out.wav a.type=FUZZ a.amt=0.7 re=0.6 re.type=MODAL mo=0.5 mo.type=CHAOS
 ```
 
-The tests cover the oversampler null (wet and dry line up to the sample), drive loudness never dropping as DRV rises, SHAPE making a clear difference on every type, HPF self-oscillation level and pitch, every MOTION and RESO type staying finite and bounded, HAVOC ringing on past unity feedback and its CRUSH darkening the sweep, SHIFT leaving nothing behind when it's turned down, no level dip after SMASH (held, or fired by a gate in time with the music), no silence after SMASH with crushers and OUTPUT up, the output never passing -4 dBFS (SMASH held, SHIFT up, any clip type, CEILING and OUT asked for more), the RESO freeze, BYPASS nulling against the clean input (-97 dB) and the output sources staying in range. The keys accepted on the command line are listed at the top of the file.
+The tests cover the oversampler null (wet and dry line up to the sample), drive loudness never dropping as DRV rises, SHAPE making a clear difference on every type, HPF self-oscillation level and pitch, every MOTION and RESO type staying finite and bounded, HAVOC ringing on past unity feedback and its CRUSH darkening the sweep, SHIFT leaving nothing behind when it's turned down, no level dip after SMASH (held, or fired by a gate in time with the music), no silence after SMASH with crushers and OUTPUT up, the output never passing -4 dBFS (SMASH held, SHIFT up, any clip type, CEILING and OUT asked for more), 4-sample audio blocks sounding the same as 48 (bit-exact on steady settings for every type but SHIFT, every 50 ms within 0.5 dB with knobs moving, SMASH on a rhythm and SHIFT on), the RESO freeze, BYPASS nulling against the clean input (-97 dB) and the output sources staying in range. The keys accepted on the command line are listed at the top of the file.
 
 ## Repo layout
 
 | Path | What's there |
 |---|---|
 | `dsp/` | all the audio code, plain C++ with no platform dependencies: `chain.h` (the whole chain), `drive.h`, `oversampler.h` (+ `halfband_coefs.h`), `svf.h` (SVF + MS-20 HPF), `motion.h`, `reso.h`, `squash.h`, `outs.h`, `util.h` |
-| `firmware/` | Kali app: `main.cpp` (UI, pages, audio callback, saving), `kali_hw.h` (OLED and DAC7554 drivers, pin names) |
+| `firmware/` | Kali app: `main.cpp` (UI, pages, 1 kHz control timer, audio callback, saving), `kali_hw.h` (OLED and DAC7554 drivers, pin names), `kali_sram.lds` (linker script with the ITCM section) |
 | `harness/` | offline renderer and tests |
 | `hwtest/` | hardware bring-up firmware |
 | `tools/` | `flash-kali.sh`, `halfband.py` (generates the oversampling filters), `boot_emu.py` (Unicorn emulator used to boot-check builds and count CPU) |
@@ -385,7 +388,7 @@ The tests cover the oversampler null (wet and dry line up to the sample), drive 
 
 ## Design notes
 
-- **CPU:** worst case (both drives up, CHAOS and CHORD on, all outs) is about 193k instructions per 48-sample block in the emulator, an estimated 50-60% of the H750 on hardware. The drives and oversampler work a block at a time with one type decision per block; SQUASH uses fast log and exp.
+- **CPU:** in 4-sample blocks a heavy patch (both drives up, MOTION and RESO on) peaks at about 75% on hardware; in 48-sample blocks it was about 35% plus the whine. Small blocks only cost that little with the audio code in ITCM: from SRAM through the instruction cache the same patch peaked past 100% at 4 and the dropped blocks sounded like crush. The drives and oversampler work a block at a time with one type decision per block; SQUASH uses fast log and exp.
 - **Levels:** the Bribes rule. Every drive gets louder as DRV rises, never quieter; only SQUASH catches the top.
 - **HPF audio FM:** each channel already has its own filter, so per-channel FM is all the stereo movement needs; SPREAD is a fixed L/R offset on top, and SPREAD FM moves that offset with the audio (the two cutoffs go opposite ways), which is what turns a mono mix into stereo chaos. The cutoff glides on the knob only (5 ms), so the FM isn't smoothed away, and it runs through a per-sample Pade tan instead of `tanf`.
 - **Output stages:** Kali's CV out stages invert (higher DAC code = lower voltage); the firmware flips it, so POS really is positive.
